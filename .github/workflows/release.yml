@@ -48,6 +48,7 @@ jobs:
   desktop:
     name: Desktop (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
       fail-fast: false
       matrix:
