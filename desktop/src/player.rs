@@ -36,7 +36,8 @@ impl AudioPlayer {
         sink.set_volume(self.volume);
         sink.append(source);
         sink.play();
-        if let Some(old) = self.sink.lock().unwrap().replace(sink) {
+        let old = { self.sink.lock().unwrap().replace(sink) };
+        if let Some(old) = old {
             old.stop();
         }
         Ok(())
@@ -72,7 +73,8 @@ impl AudioPlayer {
     }
 
     pub fn stop(&self) {
-        if let Some(old) = self.sink.lock().unwrap().take() {
+        let old = { self.sink.lock().unwrap().take() };
+        if let Some(old) = old {
             old.stop();
         }
     }

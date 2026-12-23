@@ -433,9 +433,8 @@ impl eframe::App for ShadowCloudDesktop {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.covers.drain_ready(ctx);
 
-        if let Some((access, refresh, expires_at, name)) =
-            self.shared.lock().unwrap().auth_result.take()
-        {
+        let auth_res = { self.shared.lock().unwrap().auth_result.take() };
+        if let Some((access, refresh, expires_at, name)) = auth_res {
             self.cfg.oauth_token = Some(access);
             self.cfg.refresh_token = refresh;
             self.cfg.expires_at_ms = expires_at;
@@ -443,24 +442,31 @@ impl eframe::App for ShadowCloudDesktop {
             self.cfg.save();
             self.pkce_verifier = None;
             self.auth_code_input.clear();
-            self.shared.lock().unwrap().username = Some(name.clone());
-            self.shared.lock().unwrap().status = format!("Вы вошли как {name}");
+            {
+                let mut s = self.shared.lock().unwrap();
+                s.username = Some(name.clone());
+                s.status = format!("Вы вошли как {name}");
+            }
             self.load_likes();
             self.load_stream();
         }
 
-        if let Some((track, bytes)) = self.shared.lock().unwrap().pending_audio.take() {
+        let pending = { self.shared.lock().unwrap().pending_audio.take() };
+        if let Some((track, bytes)) = pending {
             match self.player.play_bytes(bytes) {
                 Ok(()) => {
                     self.shared.lock().unwrap().status =
                         format!("Играет: {} — {}", track.artist, track.title);
                 }
-                Err(e) => self.shared.lock().unwrap().status = e,
+                Err(e) => {
+                    self.shared.lock().unwrap().status = e;
+                }
             }
         }
 
-        // Auto-advance when current track finishes
+        // Auto-advance ONCE when current track finishes (never spam on every frame)
         if self.player.has_track() && self.player.is_finished() {
+            self.player.stop();
             self.play_offset(1);
         }
 
