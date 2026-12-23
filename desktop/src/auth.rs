@@ -176,7 +176,121 @@ pub async fn exchange_auth_code(
     Err(last_err)
 }
 
-#[allow(dead_code)]
+pub const OAUTH_HANDOFF_PORT: u16 = 43829;
+
+pub fn handoff_file_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("shadowcloud-oauth-code.txt")
+}
+
+/// Called early in `main()`. If launched via `sc://auth?code=...`, forwards the URI
+/// to the running instance (or writes it to a temp file) and returns `true` to exit.
+pub fn maybe_handle_sc_callback_arg() -> bool {
+    let Some(arg) = std::env::args().skip(1).find(|a| a.starts_with("sc://")) else {
+        return false;
+    };
+    use std::io::Write;
+    if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", OAUTH_HANDOFF_PORT)) {
+        let _ = stream.write_all(arg.as_bytes());
+        let _ = stream.flush();
+    } else {
+        let _ = std::fs::write(handoff_file_path(), arg.as_bytes());
+    }
+    true
+}
+
+#[cfg(target_os = "windows")]
+fn run_reg(args: &[&str]) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("reg")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub fn is_sc_scheme_registered() -> bool {
+    run_reg(&["query", r"HKCU\Software\Classes\sc\shell\open\command"]).is_ok()
+}
+
+#[cfg(target_os = "windows")]
+pub fn register_sc_scheme() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let cmd_val = format!("\"{}\" \"%1\"", exe.display());
+    run_reg(&["add", r"HKCU\Software\Classes\sc", "/ve", "/d", "URL:SoundCloud OAuth", "/f"])?;
+    run_reg(&["add", r"HKCU\Software\Classes\sc", "/v", "URL Protocol", "/d", "", "/f"])?;
+    run_reg(&[
+        "add",
+        r"HKCU\Software\Classes\sc\shell\open\command",
+        "/ve",
+        "/d",
+        &cmd_val,
+        "/f",
+    ])
+}
+
+#[cfg(target_os = "windows")]
+pub fn unregister_sc_scheme() -> Result<(), String> {
+    run_reg(&["delete", r"HKCU\Software\Classes\sc", "/f"])
+}
+
+#[cfg(target_os = "linux")]
+fn linux_desktop_file() -> Option<std::path::PathBuf> {
+    let base = dirs::data_local_dir()?;
+    Some(base.join("applications").join("shadowcloud.desktop"))
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_sc_scheme_registered() -> bool {
+    linux_desktop_file().map(|p| p.exists()).unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+pub fn register_sc_scheme() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let path = linux_desktop_file().ok_or("Не найден ~/.local/share")?;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let content = format!(
+        "[Desktop Entry]\nType=Application\nName=ShadowCloud\nExec=\"{}\" %u\nTerminal=false\nNoDisplay=true\nMimeType=x-scheme-handler/sc;\n",
+        exe.display()
+    );
+    std::fs::write(&path, content).map_err(|e| e.to_string())?;
+    let _ = std::process::Command::new("xdg-mime")
+        .args(["default", "shadowcloud.desktop", "x-scheme-handler/sc"])
+        .output();
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub fn unregister_sc_scheme() -> Result<(), String> {
+    if let Some(path) = linux_desktop_file() {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+pub fn is_sc_scheme_registered() -> bool {
+    false
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+pub fn register_sc_scheme() -> Result<(), String> {
+    Err("На macOS для sc:// нужен .app bundle — вставьте ссылку sc://auth?code=... вручную".into())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+pub fn unregister_sc_scheme() -> Result<(), String> {
+    Ok(())
+}
+
 pub async fn refresh_access_token(
     refresh_token: &str,
     proxy_url: Option<&str>,

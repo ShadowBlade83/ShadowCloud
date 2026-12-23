@@ -67,6 +67,7 @@ struct SharedData {
     update_status: String,
     update_busy: bool,
     should_exit_for_update: bool,
+    incoming_auth_uri: Option<String>,
 }
 
 struct ShadowCloudDesktop {
@@ -85,6 +86,7 @@ struct ShadowCloudDesktop {
     pkce_verifier: Option<String>,
     auth_code_input: String,
     now_playing_open: bool,
+    sc_registered: bool,
 }
 
 impl ShadowCloudDesktop {
@@ -110,6 +112,27 @@ impl ShadowCloudDesktop {
             status: format!("DPI прокси 127.0.0.1:{}", proxy.port),
             ..Default::default()
         }));
+        // Start local OAuth callback listener for `sc://auth?code=...` handoff
+        let sh_cb = shared.clone();
+        rt.spawn(async move {
+            use tokio::io::AsyncReadExt;
+            if let Ok(listener) =
+                tokio::net::TcpListener::bind(("127.0.0.1", auth::OAUTH_HANDOFF_PORT)).await
+            {
+                loop {
+                    if let Ok((mut sock, _)) = listener.accept().await {
+                        let mut buf = Vec::new();
+                        if sock.read_to_end(&mut buf).await.is_ok() {
+                            let uri = String::from_utf8_lossy(&buf).trim().to_owned();
+                            if !uri.is_empty() {
+                                sh_cb.lock().unwrap().incoming_auth_uri = Some(uri);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
         let logo = app_icon::logo_texture(&cc.egui_ctx);
         let app = Self {
             rt,
@@ -127,9 +150,11 @@ impl ShadowCloudDesktop {
             pkce_verifier: None,
             auth_code_input: String::new(),
             now_playing_open: false,
+            sc_registered: auth::is_sc_scheme_registered(),
         };
         app.load_charts();
         if app.cfg.oauth_token.is_some() {
+            app.maybe_refresh_token();
             app.load_likes();
             app.load_stream();
         }
@@ -277,6 +302,86 @@ impl ShadowCloudDesktop {
         if let Some((t, q)) = next {
             self.play_track(t, q);
         }
+    }
+
+    fn maybe_refresh_token(&self) {
+        let Some(ref_tok) = self.cfg.refresh_token.clone() else {
+            return;
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        if self.cfg.expires_at_ms > 0 && now_ms + 120_000 < self.cfg.expires_at_ms {
+            return;
+        }
+        let proxy_opt = if !self.cfg.upstream_proxy.trim().is_empty() {
+            Some(self.cfg.upstream_proxy.trim().to_owned())
+        } else if self.cfg.dpi_enabled && !self.cfg.strategy.eq_ignore_ascii_case("plain") {
+            Some(self.proxy.url())
+        } else {
+            None
+        };
+        let sh = self.shared.clone();
+        let cid = self.cfg.client_id.clone();
+        self.rt.spawn(async move {
+            if let Ok(pair) = auth::refresh_access_token(&ref_tok, proxy_opt.as_deref()).await {
+                let sc = SoundCloudClient::new(cid, Some(pair.access_token.clone()), proxy_opt);
+                let name = sc
+                    .get_me()
+                    .await
+                    .map(|(_, u)| u)
+                    .unwrap_or_else(|_| "User".into());
+                sh.lock().unwrap().auth_result = Some((
+                    pair.access_token,
+                    pair.refresh_token,
+                    pair.expires_at_ms,
+                    name,
+                ));
+            }
+        });
+    }
+
+    fn complete_pkce_login(&self, raw_input: &str) {
+        let Some(code) = auth::extract_auth_code(raw_input) else {
+            self.shared.lock().unwrap().status = "Не найден параметр code= в ссылке".into();
+            return;
+        };
+        let Some(verifier) = self.pkce_verifier.clone() else {
+            self.shared.lock().unwrap().status = "Сначала нажмите «Войти через SoundCloud»".into();
+            return;
+        };
+        let proxy_opt = if !self.cfg.upstream_proxy.trim().is_empty() {
+            Some(self.cfg.upstream_proxy.trim().to_owned())
+        } else if self.cfg.dpi_enabled && !self.cfg.strategy.eq_ignore_ascii_case("plain") {
+            Some(self.proxy.url())
+        } else {
+            None
+        };
+        let sh = self.shared.clone();
+        let cid = self.cfg.client_id.clone();
+        sh.lock().unwrap().status = "Обмениваю код на токен...".into();
+        self.rt.spawn(async move {
+            match auth::exchange_auth_code(&code, &verifier, proxy_opt.as_deref()).await {
+                Ok(pair) => {
+                    let sc = SoundCloudClient::new(cid, Some(pair.access_token.clone()), proxy_opt);
+                    let name = sc
+                        .get_me()
+                        .await
+                        .map(|(_, u)| u)
+                        .unwrap_or_else(|_| "User".into());
+                    sh.lock().unwrap().auth_result = Some((
+                        pair.access_token,
+                        pair.refresh_token,
+                        pair.expires_at_ms,
+                        name,
+                    ));
+                }
+                Err(e) => {
+                    sh.lock().unwrap().status = format!("Ошибка OAuth обмена: {e}");
+                }
+            }
+        });
     }
 
     fn check_updates_async(&self) {
@@ -429,6 +534,28 @@ impl ShadowCloudDesktop {
 impl eframe::App for ShadowCloudDesktop {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.covers.drain_ready(ctx);
+
+        // Auto-consume `sc://auth?code=...` forwarded from browser via registered handler
+        let incoming_uri = {
+            let mut s = self.shared.lock().unwrap();
+            s.incoming_auth_uri.take()
+        }
+        .or_else(|| {
+            let p = auth::handoff_file_path();
+            if p.exists() {
+                let txt = std::fs::read_to_string(&p).ok();
+                let _ = std::fs::remove_file(&p);
+                txt
+            } else {
+                None
+            }
+        });
+        if let Some(uri) = incoming_uri {
+            self.auth_code_input = uri.clone();
+            if self.pkce_verifier.is_some() {
+                self.complete_pkce_login(&uri);
+            }
+        }
 
         let auth_res = { self.shared.lock().unwrap().auth_result.take() };
         if let Some((access, refresh, expires_at, name)) = auth_res {
@@ -592,7 +719,7 @@ impl eframe::App for ShadowCloudDesktop {
 
         // Bottom Expressive Player Bar (3-column fixed layout, pixel-perfect alignment)
         egui::TopBottomPanel::bottom("player_bar")
-            .exact_height(96.0)
+            .exact_height(104.0)
             .frame(
                 egui::Frame::none()
                     .fill(SURFACE_LOWEST)
@@ -612,11 +739,11 @@ impl eframe::App for ShadowCloudDesktop {
                 egui::Frame::none()
                     .fill(SURFACE_HIGH)
                     .rounding(Rounding::same(22.0))
-                    .inner_margin(Margin::symmetric(16.0, 8.0))
+                    .inner_margin(Margin::symmetric(16.0, 10.0))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         let total_w = ui.available_width();
-                        let bar_h = 60.0;
+                        let bar_h = 64.0;
                         let left_w = (total_w * 0.28).clamp(200.0, 320.0);
                         let right_w = 188.0;
                         let center_w = (total_w - left_w - right_w - 16.0).max(200.0);
@@ -1418,7 +1545,44 @@ impl ShadowCloudDesktop {
                         }
                         ui.label(RichText::new(&p.title).font(bold_font(20.0)).color(PRIMARY));
                     });
-                    ui.add_space(12.0);
+                    ui.add_space(10.0);
+                    if !sel_tracks.is_empty() {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Слушать всё").font(bold_font(13.5)).color(ON_PRIMARY),
+                                    )
+                                    .fill(PRIMARY)
+                                    .rounding(Rounding::same(20.0))
+                                    .min_size(vec2(140.0, 38.0)),
+                                )
+                                .clicked()
+                            {
+                                self.play_track(sel_tracks[0].clone(), sel_tracks.clone());
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Перемешать")
+                                            .font(bold_font(13.5))
+                                            .color(ON_PRIMARY_CONTAINER),
+                                    )
+                                    .fill(SECONDARY_CONTAINER)
+                                    .rounding(Rounding::same(20.0))
+                                    .min_size(vec2(140.0, 38.0)),
+                                )
+                                .clicked()
+                            {
+                                let mut shuffled = sel_tracks.clone();
+                                shuffled.shuffle(&mut rand::thread_rng());
+                                self.shared.lock().unwrap().shuffle = true;
+                                self.play_track(shuffled[0].clone(), shuffled);
+                            }
+                        });
+                        ui.add_space(10.0);
+                    }
+                    ui.add_space(4.0);
                     for t in &sel_tracks {
                         self.render_track_row(ui, t, &sel_tracks, client, ctx, active_id, &liked_ids);
                     }
@@ -1839,8 +2003,62 @@ impl ShadowCloudDesktop {
                         self.shared.lock().unwrap().username = None;
                     }
                 } else {
+                    let registered = self.sc_registered;
+                    ui.horizontal(|ui| {
+                        let status_txt = if registered {
+                            "Схема sc://: зарегистрирована"
+                        } else {
+                            "Схема sc://: не зарегистрирована"
+                        };
+                        ui.label(
+                            RichText::new(status_txt)
+                                .size(12.5)
+                                .color(if registered { SUCCESS } else { ON_SURFACE_VARIANT }),
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(if registered {
+                                        "Обновить регистрацию sc://"
+                                    } else {
+                                        "Зарегистрировать sc:// на ShadowCloud"
+                                    })
+                                    .color(ON_PRIMARY_CONTAINER),
+                                )
+                                .fill(SURFACE_HIGH)
+                                .rounding(Rounding::same(16.0)),
+                            )
+                            .clicked()
+                        {
+                            match auth::register_sc_scheme() {
+                                Ok(()) => {
+                                    self.sc_registered = true;
+                                    self.shared.lock().unwrap().status =
+                                        "Схема sc:// успешно зарегистрирована".into();
+                                }
+                                Err(e) => {
+                                    self.shared.lock().unwrap().status =
+                                        format!("Ошибка регистрации sc://: {e}");
+                                }
+                            }
+                        }
+                        if registered
+                            && ui
+                                .add(
+                                    egui::Button::new(RichText::new("Удалить").color(ERROR_RED))
+                                        .fill(SURFACE_HIGH)
+                                        .rounding(Rounding::same(16.0)),
+                                )
+                                .clicked()
+                        {
+                            if auth::unregister_sc_scheme().is_ok() {
+                                self.sc_registered = false;
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
                     ui.label(
-                        RichText::new("Официальный вход OAuth 2.0 + PKCE (как на Android):")
+                        RichText::new("Официальный вход OAuth 2.0 + PKCE (с автообновлением токена):")
                             .font(bold_font(14.0))
                             .color(ON_SURFACE),
                     );
@@ -1894,55 +2112,8 @@ impl ShadowCloudDesktop {
                                 )
                                 .clicked()
                             {
-                                if let (Some(code), Some(verifier)) = (
-                                    auth::extract_auth_code(&self.auth_code_input),
-                                    self.pkce_verifier.clone(),
-                                ) {
-                                    let proxy_opt = if !self.cfg.upstream_proxy.trim().is_empty() {
-                                        Some(self.cfg.upstream_proxy.trim().to_owned())
-                                    } else if self.cfg.dpi_enabled
-                                        && !self.cfg.strategy.eq_ignore_ascii_case("plain")
-                                    {
-                                        Some(self.proxy.url())
-                                    } else {
-                                        None
-                                    };
-                                    let sh = self.shared.clone();
-                                    let cid = self.cfg.client_id.clone();
-                                    sh.lock().unwrap().status = "Обмениваю код на токен...".into();
-                                    self.rt.spawn(async move {
-                                        match auth::exchange_auth_code(
-                                            &code,
-                                            &verifier,
-                                            proxy_opt.as_deref(),
-                                        )
-                                        .await
-                                        {
-                                            Ok(pair) => {
-                                                let sc = SoundCloudClient::new(
-                                                    cid,
-                                                    Some(pair.access_token.clone()),
-                                                    proxy_opt,
-                                                );
-                                                let name = sc
-                                                    .get_me()
-                                                    .await
-                                                    .map(|(_, u)| u)
-                                                    .unwrap_or_else(|_| "User".into());
-                                                sh.lock().unwrap().auth_result = Some((
-                                                    pair.access_token,
-                                                    pair.refresh_token,
-                                                    pair.expires_at_ms,
-                                                    name,
-                                                ));
-                                            }
-                                            Err(e) => {
-                                                sh.lock().unwrap().status =
-                                                    format!("Ошибка OAuth обмена: {e}");
-                                            }
-                                        }
-                                    });
-                                }
+                                let raw = self.auth_code_input.clone();
+                                self.complete_pkce_login(&raw);
                             }
                         });
                     }
@@ -2049,7 +2220,16 @@ fn maybe_alloc_debug_console() {
 fn maybe_alloc_debug_console() {}
 
 fn main() -> eframe::Result<()> {
+    if auth::maybe_handle_sc_callback_arg() {
+        return Ok(());
+    }
     maybe_alloc_debug_console();
+    std::panic::set_hook(Box::new(|info| {
+        let log_path = std::env::temp_dir().join("shadowcloud-crash.log");
+        let msg = format!("{info}\n");
+        let _ = std::fs::write(&log_path, &msg);
+        eprintln!("PANIC: {msg}");
+    }));
     env_logger::init();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

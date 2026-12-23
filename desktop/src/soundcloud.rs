@@ -220,9 +220,57 @@ impl SoundCloudClient {
     }
 
     pub async fn playlist_tracks(&self, playlist_id: u64) -> Result<Vec<Track>, String> {
-        let v = self.get_json(&format!("{API}/playlists/{playlist_id}"), &[], true).await?;
+        let v = self
+            .get_json(&format!("{API}/playlists/{playlist_id}"), &[], true)
+            .await?;
         let items: Vec<Value> = v["tracks"].as_array().cloned().unwrap_or_default();
-        Ok(self.parse_tracks(&items))
+        self.complete_tracks(&items).await
+    }
+
+    /// Completes bare track stubs (`{ "id": ... }` returned by `/playlists/{id}` after the first ~5 tracks)
+    /// in batches of 50 via `GET /tracks?ids=...`, matching Android's `completeTracks()`.
+    async fn complete_tracks(&self, items: &[Value]) -> Result<Vec<Track>, String> {
+        let mut full_map: std::collections::HashMap<u64, Value> = std::collections::HashMap::new();
+        let mut missing_ids: Vec<u64> = Vec::new();
+        let mut ordered_ids: Vec<u64> = Vec::new();
+
+        for item in items {
+            let Some(id) = item["id"].as_u64() else {
+                continue;
+            };
+            ordered_ids.push(id);
+            if item["media"]["transcodings"].is_array() {
+                full_map.insert(id, item.clone());
+            } else {
+                missing_ids.push(id);
+            }
+        }
+
+        for chunk in missing_ids.chunks(50) {
+            let ids_str = chunk
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            if let Ok(v) = self
+                .get_json(&format!("{API}/tracks"), &[("ids", &ids_str)], true)
+                .await
+            {
+                if let Some(arr) = v.as_array() {
+                    for obj in arr {
+                        if let Some(id) = obj["id"].as_u64() {
+                            full_map.insert(id, obj.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let ordered_values: Vec<Value> = ordered_ids
+            .into_iter()
+            .filter_map(|id| full_map.remove(&id))
+            .collect();
+        Ok(self.parse_tracks(&ordered_values))
     }
 
     pub async fn like_track(&self, track_id: u64) -> Result<(), String> {
@@ -280,41 +328,67 @@ impl SoundCloudClient {
         }
     }
 
-    /// Resolves the best progressive MP3 stream URL (or first playable HLS URL).
+    /// Resolves the best playable unencrypted stream URL, matching Android's `resolveStream()`.
+    /// Ranks all transcodings and skips DRM-encrypted (`*-encrypted-hls`) and `audio/mpegurl` (404).
     pub async fn stream_url(&self, track: &Track) -> Result<(String, bool), String> {
-        let pick = track
+        let mut ranked: Vec<(i32, &Transcoding)> = track
             .transcodings
             .iter()
-            .find(|t| t.protocol == "progressive" && t.mime.starts_with("audio/mpeg"))
-            .or_else(|| {
-                track
-                    .transcodings
-                    .iter()
-                    .find(|t| t.protocol == "hls" && t.mime.starts_with("audio/mpeg"))
+            .filter_map(|t| {
+                let p = t.protocol.to_ascii_lowercase();
+                let m = t.mime.to_ascii_lowercase();
+                if p.contains("encrypted") || m.contains("mpegurl") {
+                    return None;
+                }
+                let score = if p == "progressive" && m.starts_with("audio/mpeg") {
+                    100
+                } else if p == "hls" && m.starts_with("audio/mpeg") {
+                    80
+                } else if p == "hls" && m.starts_with("audio/mp4") && t.preset.contains("160") {
+                    75
+                } else if p == "hls" && m.starts_with("audio/mp4") {
+                    70
+                } else if p == "progressive" {
+                    50
+                } else {
+                    return None;
+                };
+                Some((score, t))
             })
-            .or_else(|| {
-                track
-                    .transcodings
-                    .iter()
-                    .find(|t| t.protocol == "hls" && t.mime.starts_with("audio/mp4"))
-            })
-            .or_else(|| {
-                track
-                    .transcodings
-                    .iter()
-                    .find(|t| t.protocol == "progressive")
-            })
-            .or_else(|| track.transcodings.first())
-            .ok_or("Нет доступного потока")?;
-        let is_hls = pick.protocol == "hls";
-        let v = self
-            .get_json(&pick.url, &[("track_authorization", &track.authorization)], false)
-            .await?;
-        let url = v["url"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| "Пустой URL потока".to_owned())?;
-        Ok((url, is_hls))
+            .collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0));
+
+        if ranked.is_empty() {
+            if track.transcodings.iter().any(|t| t.protocol.contains("encrypted")) {
+                return Err("Трек защищён DRM (Go+)".into());
+            }
+            return Err("Нет доступного аудиопотока".into());
+        }
+
+        let mut last_err = String::new();
+        for (_, pick) in ranked {
+            let params: Vec<(&str, &str)> = if track.authorization.is_empty() {
+                vec![]
+            } else {
+                vec![("track_authorization", track.authorization.as_str())]
+            };
+            match self.get_json(&pick.url, &params, false).await {
+                Ok(v) => {
+                    if let Some(url) = v["url"].as_str().filter(|s| !s.is_empty()) {
+                        return Ok((url.to_owned(), pick.protocol == "hls"));
+                    }
+                    last_err = "Пустой URL потока".into();
+                }
+                Err(e) => {
+                    last_err = e;
+                }
+            }
+        }
+        Err(if last_err.is_empty() {
+            "Не удалось получить ссылку на поток".into()
+        } else {
+            last_err
+        })
     }
 
     /// Downloads complete playable audio bytes for a track, transparently
@@ -424,7 +498,12 @@ impl SoundCloudClient {
                         })
                     })
                     .collect();
-                if transcodings.is_empty() {
+                let has_playable = transcodings.iter().any(|t| {
+                    let p = t.protocol.to_ascii_lowercase();
+                    let m = t.mime.to_ascii_lowercase();
+                    !p.contains("encrypted") && !m.contains("mpegurl") && (p == "progressive" || p == "hls")
+                });
+                if !has_playable {
                     return None;
                 }
                 let artwork_url = v["artwork_url"]

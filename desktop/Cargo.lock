@@ -3429,7 +3429,7 @@ dependencies = [
 
 [[package]]
 name = "shadowcloud"
-version = "1.1.2"
+version = "1.1.6"
 dependencies = [
  "base64 0.22.1",
  "dirs",
@@ -3446,6 +3446,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "symphonia",
  "tokio",
  "uuid",
 ]

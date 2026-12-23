@@ -141,14 +141,24 @@ fn install_system_fonts(ctx: &egui::Context) {
         }
     }
 
+    // Embed official Google Material Icons Round font for 1-to-1 Android icons
+    fonts.font_data.insert(
+        "material_round".into(),
+        egui::FontData::from_static(include_bytes!("../assets/MaterialIconsRound-Regular.otf")),
+    );
+    fonts.families.insert(
+        egui::FontFamily::Name("icons".into()),
+        vec!["material_round".into()],
+    );
+
     if loaded_regular {
         if !fonts.families.contains_key(&egui::FontFamily::Name("bold".into())) {
             fonts
                 .families
                 .insert(egui::FontFamily::Name("bold".into()), vec!["sys_regular".into()]);
         }
-        ctx.set_fonts(fonts);
     }
+    ctx.set_fonts(fonts);
 }
 
 pub fn bold_font(size: f32) -> egui::FontId {
