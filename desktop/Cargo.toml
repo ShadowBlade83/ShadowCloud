@@ -19,6 +19,7 @@ open = "5"
 log = "0.4"
 env_logger = { version = "0.11", default-features = false }
 rand = "0.8"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

@@ -20,6 +20,7 @@ pub struct Track {
     pub title: String,
     pub artist: String,
     pub duration_ms: u64,
+    pub artwork_url: Option<String>,
     pub authorization: String,
     pub transcodings: Vec<Transcoding>,
 }
@@ -30,6 +31,7 @@ pub struct Playlist {
     pub title: String,
     pub artist: String,
     pub track_count: usize,
+    pub artwork_url: Option<String>,
     pub urn: String,
 }
 
@@ -160,11 +162,17 @@ impl SoundCloudClient {
             .filter_map(|item| {
                 let p = if item["playlist"].is_object() { &item["playlist"] } else { item };
                 let id = p["id"].as_u64()?;
+                let artwork_url = p["artwork_url"]
+                    .as_str()
+                    .or_else(|| p["calculated_artwork_url"].as_str())
+                    .or_else(|| p["user"]["avatar_url"].as_str())
+                    .map(upscale_artwork);
                 Some(Playlist {
                     id,
                     title: p["title"].as_str().unwrap_or("Playlist").to_owned(),
                     artist: p["user"]["username"].as_str().unwrap_or("Unknown").to_owned(),
                     track_count: p["track_count"].as_u64().unwrap_or(0) as usize,
+                    artwork_url,
                     urn: p["urn"].as_str().map(str::to_owned).unwrap_or_else(|| format!("soundcloud:playlists:{id}")),
                 })
             })
@@ -283,6 +291,10 @@ impl SoundCloudClient {
                 if transcodings.is_empty() {
                     return None;
                 }
+                let artwork_url = v["artwork_url"]
+                    .as_str()
+                    .or_else(|| v["user"]["avatar_url"].as_str())
+                    .map(upscale_artwork);
                 Some(Track {
                     id,
                     title: v["title"].as_str().unwrap_or("Unknown").to_owned(),
@@ -291,12 +303,19 @@ impl SoundCloudClient {
                         .as_u64()
                         .or_else(|| v["duration"].as_u64())
                         .unwrap_or(0),
+                    artwork_url,
                     authorization: v["track_authorization"].as_str().unwrap_or("").to_owned(),
                     transcodings,
                 })
             })
             .collect()
     }
+}
+
+pub fn upscale_artwork(url: &str) -> String {
+    url.replace("-large.", "-t500x500.")
+        .replace("-small.", "-t300x300.")
+        .replace("-tiny.", "-t300x300.")
 }
 
 pub fn clean_token(input: &str) -> Option<String> {

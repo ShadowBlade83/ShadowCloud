@@ -1,25 +1,28 @@
 mod bypass;
 mod config;
+mod covers;
+mod icons;
 mod player;
 mod soundcloud;
 mod strategy;
+mod theme;
 
 use bypass::{BypassProxy, BypassState};
 use config::AppConfig;
-use eframe::egui;
+use covers::CoverCache;
+use eframe::egui::{self, pos2, vec2, Align, Color32, Layout, Margin, Rect, RichText, Rounding, Stroke};
 use player::AudioPlayer;
 use rand::seq::SliceRandom;
 use soundcloud::{clean_token, Playlist, SoundCloudClient, Track};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
-
-// Material You Purple (Dark)
-const BG: egui::Color32 = egui::Color32::from_rgb(20, 18, 24);
-const SURFACE_HIGH: egui::Color32 = egui::Color32::from_rgb(43, 41, 48);
-const SURFACE_LOW: egui::Color32 = egui::Color32::from_rgb(29, 27, 32);
-const PRIMARY: egui::Color32 = egui::Color32::from_rgb(207, 188, 255);
-const PRIMARY_CONTAINER: egui::Color32 = egui::Color32::from_rgb(79, 55, 138);
-const ON_SURFACE: egui::Color32 = egui::Color32::from_rgb(230, 224, 233);
-const ON_SURFACE_VARIANT: egui::Color32 = egui::Color32::from_rgb(202, 196, 207);
+use std::time::Duration;
+use theme::{
+    apply_m3_theme, bold_font, m3_switch, BG, ERROR_RED, HEART_RED, ON_PRIMARY,
+    ON_PRIMARY_CONTAINER, ON_SURFACE, ON_SURFACE_VARIANT, OUTLINE_VARIANT, PRIMARY,
+    PRIMARY_CONTAINER, SECONDARY_CONTAINER, SUCCESS, SURFACE, SURFACE_HIGH, SURFACE_HIGHEST,
+    SURFACE_LOW, SURFACE_LOWEST,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -41,6 +44,7 @@ struct SharedData {
     charts: Vec<Track>,
     search_results: Vec<Track>,
     likes: Vec<Track>,
+    liked_ids: HashSet<u64>,
     playlists: Vec<Playlist>,
     selected_playlist_tracks: Vec<Track>,
     selected_playlist: Option<Playlist>,
@@ -51,6 +55,7 @@ struct SharedData {
     queue: Vec<Track>,
     queue_idx: usize,
     pending_audio: Option<(Track, Vec<u8>)>,
+    shuffle: bool,
 }
 
 struct ShadowCloudDesktop {
@@ -59,6 +64,7 @@ struct ShadowCloudDesktop {
     cfg: AppConfig,
     player: AudioPlayer,
     shared: Arc<Mutex<SharedData>>,
+    covers: CoverCache,
     tab: Tab,
     lib_tab: LibTab,
     genre: String,
@@ -68,7 +74,7 @@ struct ShadowCloudDesktop {
 
 impl ShadowCloudDesktop {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        Self::apply_m3_purple(&cc.egui_ctx);
+        apply_m3_theme(&cc.egui_ctx);
         let cfg = AppConfig::load();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -95,6 +101,7 @@ impl ShadowCloudDesktop {
             cfg,
             player,
             shared,
+            covers: CoverCache::default(),
             tab: Tab::Home,
             lib_tab: LibTab::Likes,
             genre: "all-music".into(),
@@ -106,22 +113,6 @@ impl ShadowCloudDesktop {
             app.load_likes();
         }
         app
-    }
-
-    fn apply_m3_purple(ctx: &egui::Context) {
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = BG;
-        visuals.window_fill = SURFACE_LOW;
-        visuals.extreme_bg_color = SURFACE_HIGH;
-        visuals.selection.bg_fill = PRIMARY_CONTAINER;
-        visuals.selection.stroke = egui::Stroke::new(1.0_f32, PRIMARY);
-        visuals.widgets.inactive.bg_fill = SURFACE_HIGH;
-        visuals.widgets.inactive.rounding = egui::Rounding::same(12.0);
-        visuals.widgets.hovered.bg_fill = PRIMARY_CONTAINER;
-        visuals.widgets.hovered.rounding = egui::Rounding::same(12.0);
-        visuals.widgets.active.bg_fill = PRIMARY_CONTAINER;
-        visuals.widgets.active.rounding = egui::Rounding::same(12.0);
-        ctx.set_visuals(visuals);
     }
 
     fn client(&self) -> SoundCloudClient {
@@ -191,9 +182,10 @@ impl ShadowCloudDesktop {
         let sh = self.shared.clone();
         sh.lock().unwrap().loading = true;
         self.rt.spawn(async move {
-            match c.liked_tracks(50).await {
+            match c.liked_tracks(100).await {
                 Ok(tracks) => {
                     let mut s = sh.lock().unwrap();
+                    s.liked_ids = tracks.iter().map(|t| t.id).collect();
                     s.likes = tracks;
                     s.status = format!("Лайки: {}", s.likes.len());
                     s.loading = false;
@@ -234,7 +226,7 @@ impl ShadowCloudDesktop {
             s.queue = queue;
             s.queue_idx = idx;
             s.playing_track = Some(track.clone());
-            s.status = format!("Загрузка: {} - {}...", track.artist, track.title);
+            s.status = format!("Загрузка: {} — {}", track.artist, track.title);
         }
         let c = self.client();
         let sh = self.shared.clone();
@@ -245,9 +237,9 @@ impl ShadowCloudDesktop {
                         let mut s = sh.lock().unwrap();
                         s.pending_audio = Some((track, bytes));
                     }
-                    Err(e) => sh.lock().unwrap().status = format!("Ошибка загрузки аудио: {e}"),
+                    Err(e) => sh.lock().unwrap().status = format!("Ошибка аудио: {e}"),
                 },
-                Err(e) => sh.lock().unwrap().status = format!("Ошибка ссылки потока: {e}"),
+                Err(e) => sh.lock().unwrap().status = format!("Ошибка потока: {e}"),
             }
         });
     }
@@ -268,6 +260,24 @@ impl ShadowCloudDesktop {
         }
     }
 
+    fn toggle_like(&self, track_id: u64) {
+        if self.cfg.oauth_token.is_none() {
+            return;
+        }
+        let c = self.client();
+        let sh = self.shared.clone();
+        self.rt.spawn(async move {
+            match c.like_track(track_id).await {
+                Ok(()) => {
+                    let mut s = sh.lock().unwrap();
+                    s.liked_ids.insert(track_id);
+                    s.status = "Добавлено в лайки".into();
+                }
+                Err(e) => sh.lock().unwrap().status = format!("Ошибка лайка: {e}"),
+            }
+        });
+    }
+
     fn run_diag(&self) {
         let c = self.client();
         let sh = self.shared.clone();
@@ -276,7 +286,7 @@ impl ShadowCloudDesktop {
         let port = self.proxy.port;
         self.rt.spawn(async move {
             let mut lines = vec![format!(
-                "DPI: {} | стратегия: {} | порт: {}",
+                "DPI: {}  |  стратегия: {}  |  порт: {}",
                 if enabled { "ВКЛ" } else { "ВЫКЛ" },
                 strat,
                 port
@@ -296,42 +306,130 @@ impl ShadowCloudDesktop {
             sh.lock().unwrap().diag_log = lines;
         });
     }
+
+    fn draw_artwork(
+        &mut self,
+        ui: &mut egui::Ui,
+        url: Option<&str>,
+        size: f32,
+        rounding: f32,
+        client: &SoundCloudClient,
+        ctx: &egui::Context,
+    ) -> Rect {
+        let (rect, _) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
+        let tex_id = url.and_then(|u| self.covers.get_or_fetch(u, client, self.rt.handle(), ctx).map(|t| t.id()));
+        if let Some(tid) = tex_id {
+            ui.painter().image(
+                tid,
+                rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            // Soft rounded border mask using panel stroke
+            ui.painter()
+                .rect_stroke(rect, rounding, Stroke::new(1.0_f32, OUTLINE_VARIANT.linear_multiply(0.3)));
+        } else {
+            ui.painter().rect_filled(rect, rounding, SURFACE_HIGH);
+            icons::draw_music_note(
+                ui.painter(),
+                rect.center(),
+                size * 0.45,
+                PRIMARY.linear_multiply(0.55),
+            );
+        }
+        rect
+    }
 }
 
 impl eframe::App for ShadowCloudDesktop {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Consume any downloaded audio bytes on main thread for rodio.
+        self.covers.drain_ready(ctx);
+
         if let Some((track, bytes)) = self.shared.lock().unwrap().pending_audio.take() {
             match self.player.play_bytes(bytes) {
-                Ok(()) => self.shared.lock().unwrap().status = format!("Играет: {} - {}", track.artist, track.title),
+                Ok(()) => {
+                    self.shared.lock().unwrap().status =
+                        format!("Играет: {} — {}", track.artist, track.title);
+                }
                 Err(e) => self.shared.lock().unwrap().status = e,
             }
         }
 
-        // Sidebar navigation
+        // Auto-advance when current track finishes
+        if self.player.has_track() && self.player.is_finished() {
+            self.play_offset(1);
+        }
+
+        if self.player.has_track() && !self.player.is_paused() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+
+        let client = self.client();
+
+        // Sidebar Navigation (Material 3 Navigation Drawer)
         egui::SidePanel::left("sidebar")
-            .exact_width(210.0)
-            .frame(egui::Frame::none().fill(SURFACE_LOW).inner_margin(egui::Margin::same(14.0)))
+            .exact_width(232.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(SURFACE_LOW)
+                    .inner_margin(Margin::symmetric(14.0, 18.0)),
+            )
             .show(ctx, |ui| {
-                ui.heading(egui::RichText::new("ShadowCloud").color(PRIMARY).strong().size(22.0));
-                ui.label(egui::RichText::new("Material Design 3 • DPI").color(ON_SURFACE_VARIANT).size(11.0));
-                ui.add_space(16.0);
+                // Brand Header
+                ui.horizontal(|ui| {
+                    let (badge, _) = ui.allocate_exact_size(vec2(38.0, 38.0), egui::Sense::hover());
+                    ui.painter().rect_filled(badge, 12.0, PRIMARY_CONTAINER);
+                    icons::draw_music_note(ui.painter(), badge.center(), 22.0, PRIMARY);
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("ShadowCloud")
+                                .font(bold_font(19.0))
+                                .color(ON_SURFACE),
+                        );
+                        ui.label(
+                            RichText::new("Material You • DPI")
+                                .size(11.0)
+                                .color(PRIMARY),
+                        );
+                    });
+                });
+
+                ui.add_space(24.0);
 
                 for (t, label) in [
-                    (Tab::Home, "🏠  Главная"),
-                    (Tab::Search, "🔍  Поиск"),
-                    (Tab::Library, "🎵  Медиатека"),
-                    (Tab::Settings, "⚙  Настройки"),
+                    (Tab::Home, "Главная"),
+                    (Tab::Search, "Поиск"),
+                    (Tab::Library, "Медиатека"),
+                    (Tab::Settings, "Настройки"),
                 ] {
                     let selected = self.tab == t;
-                    let btn = egui::Button::new(
-                        egui::RichText::new(label)
-                            .color(if selected { PRIMARY } else { ON_SURFACE })
-                            .size(14.0),
-                    )
-                    .fill(if selected { PRIMARY_CONTAINER } else { egui::Color32::TRANSPARENT })
-                    .min_size(egui::vec2(180.0, 38.0));
-                    if ui.add(btn).clicked() {
+                    let (rect, resp) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 44.0), egui::Sense::click());
+                    let bg = if selected {
+                        PRIMARY_CONTAINER
+                    } else if resp.hovered() {
+                        SURFACE_HIGH
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    ui.painter().rect_filled(rect, 22.0, bg);
+                    let fg = if selected { ON_PRIMARY_CONTAINER } else { ON_SURFACE_VARIANT };
+                    let icon_c = pos2(rect.left() + 24.0, rect.center().y);
+                    match t {
+                        Tab::Home => icons::draw_home(ui.painter(), icon_c, 19.0, fg),
+                        Tab::Search => icons::draw_search(ui.painter(), icon_c, 19.0, fg),
+                        Tab::Library => icons::draw_library(ui.painter(), icon_c, 19.0, fg),
+                        Tab::Settings => icons::draw_settings(ui.painter(), icon_c, 19.0, fg),
+                    }
+                    ui.painter().text(
+                        pos2(rect.left() + 48.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        label,
+                        if selected { bold_font(14.5) } else { egui::FontId::proportional(14.5) },
+                        fg,
+                    );
+                    if resp.clicked() {
                         self.tab = t;
                         if t == Tab::Library && self.cfg.oauth_token.is_some() {
                             if self.lib_tab == LibTab::Likes {
@@ -344,64 +442,243 @@ impl eframe::App for ShadowCloudDesktop {
                     ui.add_space(4.0);
                 }
 
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    let dpi_txt = if self.cfg.dpi_enabled {
-                        format!("🛡 DPI: {}", self.cfg.strategy)
+                // Bottom DPI status pill
+                ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                    let (pill, resp) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 42.0), egui::Sense::click());
+                    let bg = if self.cfg.dpi_enabled {
+                        PRIMARY_CONTAINER.linear_multiply(0.55)
                     } else {
-                        "🛡 DPI: выкл".into()
+                        SURFACE_HIGH
                     };
-                    ui.label(egui::RichText::new(dpi_txt).color(PRIMARY).size(12.0));
+                    ui.painter().rect_filled(pill, 16.0, bg);
+                    let ic = if self.cfg.dpi_enabled { PRIMARY } else { ON_SURFACE_VARIANT };
+                    icons::draw_shield(ui.painter(), pos2(pill.left() + 22.0, pill.center().y), 18.0, ic);
+                    let txt = if self.cfg.dpi_enabled {
+                        format!("DPI: {}", self.cfg.strategy)
+                    } else {
+                        "DPI выключен".into()
+                    };
+                    ui.painter().text(
+                        pos2(pill.left() + 40.0, pill.center().y - 6.0),
+                        egui::Align2::LEFT_CENTER,
+                        txt,
+                        bold_font(12.5),
+                        ON_SURFACE,
+                    );
+                    ui.painter().text(
+                        pos2(pill.left() + 40.0, pill.center().y + 8.0),
+                        egui::Align2::LEFT_CENTER,
+                        format!("127.0.0.1:{}", self.proxy.port),
+                        egui::FontId::proportional(10.5),
+                        ON_SURFACE_VARIANT,
+                    );
+                    if resp.clicked() {
+                        self.tab = Tab::Settings;
+                    }
                 });
             });
 
-        // Bottom player bar
+        // Bottom Expressive Player Bar
         egui::TopBottomPanel::bottom("player_bar")
-            .exact_height(68.0)
-            .frame(egui::Frame::none().fill(SURFACE_HIGH).inner_margin(egui::Margin::symmetric(16.0, 10.0)))
+            .exact_height(86.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(SURFACE_LOWEST)
+                    .inner_margin(Margin::symmetric(16.0, 10.0)),
+            )
             .show(ctx, |ui| {
-                let (playing_track, status) = {
+                let (playing_track, status, liked_ids, shuffle) = {
                     let s = self.shared.lock().unwrap();
-                    (s.playing_track.clone(), s.status.clone())
+                    (
+                        s.playing_track.clone(),
+                        s.status.clone(),
+                        s.liked_ids.clone(),
+                        s.shuffle,
+                    )
                 };
-                ui.horizontal_centered(|ui| {
-                    ui.vertical(|ui| {
-                        if let Some(t) = playing_track {
-                            ui.label(egui::RichText::new(&t.title).color(ON_SURFACE).strong());
-                            ui.label(egui::RichText::new(&t.artist).color(ON_SURFACE_VARIANT).size(12.0));
-                        } else {
-                            ui.label(egui::RichText::new(&status).color(ON_SURFACE_VARIANT).size(12.0));
-                        }
+
+                egui::Frame::none()
+                    .fill(SURFACE_HIGH)
+                    .rounding(Rounding::same(22.0))
+                    .inner_margin(Margin::symmetric(14.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            // Left: Cover + Title/Artist + Like
+                            let left_w = 270.0;
+                            ui.allocate_ui_with_layout(
+                                vec2(left_w, 52.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    let art = playing_track.as_ref().and_then(|t| t.artwork_url.as_deref());
+                                    self.draw_artwork(ui, art, 48.0, 12.0, &client, ctx);
+                                    ui.add_space(6.0);
+                                    ui.vertical(|ui| {
+                                        if let Some(t) = &playing_track {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&t.title)
+                                                        .font(bold_font(13.5))
+                                                        .color(ON_SURFACE),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&t.artist)
+                                                        .size(12.0)
+                                                        .color(ON_SURFACE_VARIANT),
+                                                )
+                                                .truncate(),
+                                            );
+                                        } else {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&status)
+                                                        .size(12.5)
+                                                        .color(ON_SURFACE_VARIANT),
+                                                )
+                                                .truncate(),
+                                            );
+                                        }
+                                    });
+                                    if let Some(t) = &playing_track {
+                                        if self.cfg.oauth_token.is_some() {
+                                            let liked = liked_ids.contains(&t.id);
+                                            if icons::icon_button(
+                                                ui,
+                                                30.0,
+                                                Color32::TRANSPARENT,
+                                                SURFACE_HIGHEST,
+                                                |p, c, s, col| icons::draw_heart(p, c, s, col, liked),
+                                                if liked { HEART_RED } else { ON_SURFACE_VARIANT },
+                                            )
+                                            .clicked()
+                                            {
+                                                self.toggle_like(t.id);
+                                            }
+                                        }
+                                    }
+                                },
+                            );
+
+                            // Right: Volume
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let mut vol = self.player.volume;
+                                let slider = egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false);
+                                if ui.add_sized(vec2(96.0, 20.0), slider).changed() {
+                                    self.player.set_volume(vol);
+                                    self.cfg.volume = vol;
+                                    self.cfg.save();
+                                }
+                                let (vr, _) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover());
+                                icons::draw_volume(ui.painter(), vr.center(), 18.0, ON_SURFACE_VARIANT);
+
+                                // Center: Transport + Progress
+                                ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                                    ui.horizontal(|ui| {
+                                        let shuf_col = if shuffle { PRIMARY } else { ON_SURFACE_VARIANT };
+                                        if icons::icon_button(
+                                            ui,
+                                            30.0,
+                                            Color32::TRANSPARENT,
+                                            SURFACE_HIGHEST,
+                                            icons::draw_shuffle,
+                                            shuf_col,
+                                        )
+                                        .clicked()
+                                        {
+                                            let mut s = self.shared.lock().unwrap();
+                                            s.shuffle = !s.shuffle;
+                                            if s.shuffle && s.queue.len() > 1 {
+                                                let cur = s.playing_track.as_ref().map(|t| t.id);
+                                                s.queue.shuffle(&mut rand::thread_rng());
+                                                if let Some(cid) = cur {
+                                                    if let Some(pos) = s.queue.iter().position(|t| t.id == cid) {
+                                                        s.queue.swap(0, pos);
+                                                        s.queue_idx = 0;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if icons::icon_button(
+                                            ui,
+                                            32.0,
+                                            Color32::TRANSPARENT,
+                                            SURFACE_HIGHEST,
+                                            icons::draw_prev,
+                                            ON_SURFACE,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.play_offset(-1);
+                                        }
+                                        let paused = self.player.is_paused();
+                                        if icons::icon_button(
+                                            ui,
+                                            40.0,
+                                            PRIMARY,
+                                            ON_PRIMARY_CONTAINER,
+                                            if paused { icons::draw_play } else { icons::draw_pause },
+                                            ON_PRIMARY,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.player.toggle_pause();
+                                        }
+                                        if icons::icon_button(
+                                            ui,
+                                            32.0,
+                                            Color32::TRANSPARENT,
+                                            SURFACE_HIGHEST,
+                                            icons::draw_next,
+                                            ON_SURFACE,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.play_offset(1);
+                                        }
+                                    });
+
+                                    // Sleek progress bar
+                                    if let Some(t) = &playing_track {
+                                        let total_s = (t.duration_ms as f32 / 1000.0).max(1.0);
+                                        let mut pos_s = self.player.position().as_secs_f32().min(total_s);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(fmt_sec(pos_s as u64))
+                                                    .size(10.5)
+                                                    .color(ON_SURFACE_VARIANT),
+                                            );
+                                            let bar_w = (ui.available_width() - 46.0).clamp(120.0, 380.0);
+                                            let resp = ui.add_sized(
+                                                vec2(bar_w, 12.0),
+                                                egui::Slider::new(&mut pos_s, 0.0..=total_s).show_value(false),
+                                            );
+                                            if resp.changed() {
+                                                self.player.try_seek(Duration::from_secs_f32(pos_s));
+                                            }
+                                            ui.label(
+                                                RichText::new(fmt_sec(total_s as u64))
+                                                    .size(10.5)
+                                                    .color(ON_SURFACE_VARIANT),
+                                            );
+                                        });
+                                    }
+                                });
+                            });
+                        });
                     });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let mut vol = self.player.volume;
-                        if ui.add(egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false)).changed() {
-                            self.player.set_volume(vol);
-                            self.cfg.volume = vol;
-                            self.cfg.save();
-                        }
-                        ui.label("🔊");
-                        if ui.button("⏭").clicked() {
-                            self.play_offset(1);
-                        }
-                        let pp = if self.player.is_paused() { "▶" } else { "⏸" };
-                        if ui.button(pp).clicked() {
-                            self.player.toggle_pause();
-                        }
-                        if ui.button("⏮").clicked() {
-                            self.play_offset(-1);
-                        }
-                    });
-                });
             });
 
-        // Main content
+        // Main Content Area
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::same(18.0)))
+            .frame(egui::Frame::none().fill(BG).inner_margin(Margin::symmetric(24.0, 20.0)))
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
-                    Tab::Home => self.render_home(ui),
-                    Tab::Search => self.render_search(ui),
-                    Tab::Library => self.render_library(ui),
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.tab {
+                    Tab::Home => self.render_home(ui, &client, ctx),
+                    Tab::Search => self.render_search(ui, &client, ctx),
+                    Tab::Library => self.render_library(ui, &client, ctx),
                     Tab::Settings => self.render_settings(ui),
                 });
             });
@@ -409,50 +686,186 @@ impl eframe::App for ShadowCloudDesktop {
 }
 
 impl ShadowCloudDesktop {
-    fn render_track_row(&self, ui: &mut egui::Ui, track: &Track, queue: &[Track]) {
-        egui::Frame::none()
-            .fill(SURFACE_LOW)
-            .rounding(egui::Rounding::same(12.0))
-            .inner_margin(egui::Margin::symmetric(12.0, 8.0))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("▶").clicked() {
-                        self.play_track(track.clone(), queue.to_vec());
-                    }
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(&track.title).color(ON_SURFACE).strong());
-                        let mins = track.duration_ms / 60_000;
-                        let secs = (track.duration_ms / 1000) % 60;
-                        ui.label(
-                            egui::RichText::new(format!("{} • {}:{:02}", track.artist, mins, secs))
-                                .color(ON_SURFACE_VARIANT)
-                                .size(12.0),
-                        );
-                    });
-                    if self.cfg.oauth_token.is_some() {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("❤").clicked() {
-                                let c = self.client();
-                                let tid = track.id;
-                                let sh = self.shared.clone();
-                                self.rt.spawn(async move {
-                                    let msg = match c.like_track(tid).await {
-                                        Ok(()) => "Лайк поставлен".into(),
-                                        Err(e) => format!("Ошибка лайка: {e}"),
-                                    };
-                                    sh.lock().unwrap().status = msg;
-                                });
-                            }
-                        });
-                    }
-                });
-            });
+    fn render_track_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        track: &Track,
+        queue: &[Track],
+        client: &SoundCloudClient,
+        ctx: &egui::Context,
+    ) {
+        let card_w = 166.0;
+        let (rect, resp) = ui.allocate_exact_size(vec2(card_w, 224.0), egui::Sense::click());
+        let bg = if resp.hovered() { SURFACE_HIGH } else { SURFACE_LOW };
+        ui.painter().rect_filled(rect, 18.0, bg);
+        if resp.hovered() {
+            ui.painter()
+                .rect_stroke(rect, 18.0, Stroke::new(1.0_f32, PRIMARY.linear_multiply(0.35)));
+        }
+
+        let art_rect = Rect::from_min_size(rect.min + vec2(10.0, 10.0), vec2(card_w - 20.0, card_w - 20.0));
+        let tex_id = track
+            .artwork_url
+            .as_deref()
+            .and_then(|u| self.covers.get_or_fetch(u, client, self.rt.handle(), ctx).map(|t| t.id()));
+        if let Some(tid) = tex_id {
+            ui.painter().image(
+                tid,
+                art_rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            ui.painter().rect_filled(art_rect, 14.0, SURFACE_HIGH);
+            icons::draw_music_note(ui.painter(), art_rect.center(), 48.0, PRIMARY.linear_multiply(0.55));
+        }
+
+        if resp.hovered() {
+            let btn_c = pos2(art_rect.right() - 24.0, art_rect.bottom() - 24.0);
+            ui.painter().circle_filled(btn_c, 20.0, PRIMARY);
+            icons::draw_play(ui.painter(), btn_c, 18.0, ON_PRIMARY);
+        }
+
+        let title = truncate_chars(&track.title, 20);
+        let artist = truncate_chars(&track.artist, 22);
+        ui.painter().text(
+            pos2(rect.left() + 12.0, art_rect.bottom() + 16.0),
+            egui::Align2::LEFT_CENTER,
+            title,
+            bold_font(13.5),
+            ON_SURFACE,
+        );
+        ui.painter().text(
+            pos2(rect.left() + 12.0, art_rect.bottom() + 36.0),
+            egui::Align2::LEFT_CENTER,
+            artist,
+            egui::FontId::proportional(12.0),
+            ON_SURFACE_VARIANT,
+        );
+
+        if resp.clicked() {
+            self.play_track(track.clone(), queue.to_vec());
+        }
+    }
+
+    fn render_track_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        track: &Track,
+        queue: &[Track],
+        client: &SoundCloudClient,
+        ctx: &egui::Context,
+        active_id: Option<u64>,
+        liked_ids: &HashSet<u64>,
+    ) {
+        let is_active = active_id == Some(track.id);
+        let liked = liked_ids.contains(&track.id);
+        let w = ui.available_width();
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, 64.0), egui::Sense::click());
+        let bg = if is_active {
+            PRIMARY_CONTAINER.linear_multiply(0.45)
+        } else if resp.hovered() {
+            SURFACE_HIGH
+        } else {
+            SURFACE_LOW
+        };
+        ui.painter().rect_filled(rect, 16.0, bg);
+        if is_active {
+            ui.painter()
+                .rect_stroke(rect, 16.0, Stroke::new(1.0_f32, PRIMARY.linear_multiply(0.5)));
+        }
+
+        // Cover art
+        let art_rect = Rect::from_min_size(rect.min + vec2(10.0, 8.0), vec2(48.0, 48.0));
+        let tex_id = track
+            .artwork_url
+            .as_deref()
+            .and_then(|u| self.covers.get_or_fetch(u, client, self.rt.handle(), ctx).map(|t| t.id()));
+        if let Some(tid) = tex_id {
+            ui.painter().image(
+                tid,
+                art_rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            ui.painter().rect_filled(art_rect, 10.0, SURFACE_HIGH);
+            icons::draw_music_note(ui.painter(), art_rect.center(), 20.0, PRIMARY.linear_multiply(0.55));
+        }
+
+        if resp.hovered() || is_active {
+            ui.painter()
+                .rect_filled(art_rect, 10.0, Color32::from_black_alpha(120));
+            icons::draw_play(ui.painter(), art_rect.center(), 18.0, PRIMARY);
+        }
+
+        // Title & artist
+        let title_col = if is_active { PRIMARY } else { ON_SURFACE };
+        ui.painter().text(
+            pos2(art_rect.right() + 14.0, rect.center().y - 9.0),
+            egui::Align2::LEFT_CENTER,
+            truncate_chars(&track.title, 62),
+            bold_font(14.0),
+            title_col,
+        );
+        let dur = fmt_sec(track.duration_ms / 1000);
+        ui.painter().text(
+            pos2(art_rect.right() + 14.0, rect.center().y + 10.0),
+            egui::Align2::LEFT_CENTER,
+            format!("{}  •  {}", truncate_chars(&track.artist, 40), dur),
+            egui::FontId::proportional(12.0),
+            ON_SURFACE_VARIANT,
+        );
+
+        // Heart button on the right
+        let heart_rect = Rect::from_center_size(pos2(rect.right() - 28.0, rect.center().y), vec2(32.0, 32.0));
+        let mut clicked_heart = false;
+        if self.cfg.oauth_token.is_some() {
+            let h_resp = ui.interact(heart_rect, ui.id().with(("heart", track.id)), egui::Sense::click());
+            if h_resp.hovered() {
+                ui.painter().circle_filled(heart_rect.center(), 16.0, SURFACE_HIGHEST);
+            }
+            icons::draw_heart(
+                ui.painter(),
+                heart_rect.center(),
+                17.0,
+                if liked { HEART_RED } else { ON_SURFACE_VARIANT },
+                liked,
+            );
+            if h_resp.clicked() {
+                clicked_heart = true;
+                self.toggle_like(track.id);
+            }
+        }
+
+        if resp.clicked() && !clicked_heart {
+            self.play_track(track.clone(), queue.to_vec());
+        }
         ui.add_space(6.0);
     }
 
-    fn render_home(&mut self, ui: &mut egui::Ui) {
-        ui.heading(egui::RichText::new("В тренде SoundCloud").color(ON_SURFACE));
-        ui.add_space(8.0);
+    fn render_home(&mut self, ui: &mut egui::Ui, client: &SoundCloudClient, ctx: &egui::Context) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Главная").font(bold_font(28.0)).color(ON_SURFACE));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icons::icon_button(
+                    ui,
+                    36.0,
+                    SURFACE_HIGH,
+                    PRIMARY_CONTAINER,
+                    icons::draw_refresh,
+                    PRIMARY,
+                )
+                .clicked()
+                {
+                    self.load_charts();
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+
+        // Pill Genre Filter Chips
         ui.horizontal_wrapped(|ui| {
             for (g, label) in [
                 ("all-music", "Все"),
@@ -465,197 +878,503 @@ impl ShadowCloudDesktop {
                 ("ambient", "Ambient"),
             ] {
                 let active = self.genre == g;
-                if ui.selectable_label(active, label).clicked() && !active {
+                let btn = egui::Button::new(
+                    RichText::new(label)
+                        .color(if active { ON_PRIMARY_CONTAINER } else { ON_SURFACE_VARIANT })
+                        .font(if active { bold_font(13.0) } else { egui::FontId::proportional(13.0) }),
+                )
+                .fill(if active { PRIMARY_CONTAINER } else { SURFACE_HIGH })
+                .rounding(Rounding::same(18.0))
+                .stroke(if active {
+                    Stroke::NONE
+                } else {
+                    Stroke::new(1.0_f32, OUTLINE_VARIANT.linear_multiply(0.5))
+                })
+                .min_size(vec2(0.0, 34.0));
+                if ui.add(btn).clicked() && !active {
                     self.genre = g.into();
                     self.load_charts();
                 }
             }
-            if ui.button("↻ Обновить").clicked() {
-                self.load_charts();
-            }
         });
-        ui.add_space(12.0);
-        let (tracks, loading) = {
+
+        ui.add_space(20.0);
+
+        let (tracks, loading, active_id, liked_ids) = {
             let s = self.shared.lock().unwrap();
-            (s.charts.clone(), s.loading)
+            (
+                s.charts.clone(),
+                s.loading,
+                s.playing_track.as_ref().map(|t| t.id),
+                s.liked_ids.clone(),
+            )
         };
+
         if loading && tracks.is_empty() {
-            ui.label("Загрузка треков...");
-        }
-        for t in &tracks {
-            self.render_track_row(ui, t, &tracks);
-        }
-    }
-
-    fn render_search(&mut self, ui: &mut egui::Ui) {
-        ui.heading(egui::RichText::new("Поиск").color(ON_SURFACE));
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.search_query)
-                    .hint_text("Трек или исполнитель...")
-                    .desired_width(360.0),
-            );
-            if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                || ui.button("Найти").clicked()
-            {
-                self.run_search();
-            }
-        });
-        ui.add_space(12.0);
-        let tracks = self.shared.lock().unwrap().search_results.clone();
-        for t in &tracks {
-            self.render_track_row(ui, t, &tracks);
-        }
-    }
-
-    fn render_library(&mut self, ui: &mut egui::Ui) {
-        ui.heading(egui::RichText::new("Медиатека").color(ON_SURFACE));
-        ui.add_space(8.0);
-        if self.cfg.oauth_token.is_none() {
-            ui.label("Войдите по OAuth-токену во вкладке «Настройки», чтобы видеть лайки и плейлисты.");
+            ui.label(RichText::new("Загрузка треков...").color(ON_SURFACE_VARIANT));
             return;
         }
+
+        // Featured Horizontal Carousel
+        ui.label(RichText::new("В тренде").font(bold_font(19.0)).color(ON_SURFACE));
+        ui.add_space(10.0);
+        egui::ScrollArea::horizontal()
+            .id_salt("trending_carousel")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for t in tracks.iter().take(12) {
+                        self.render_track_card(ui, t, &tracks, client, ctx);
+                        ui.add_space(10.0);
+                    }
+                });
+            });
+
+        ui.add_space(22.0);
+        ui.label(RichText::new("Все треки чарта").font(bold_font(19.0)).color(ON_SURFACE));
+        ui.add_space(10.0);
+        for t in &tracks {
+            self.render_track_row(ui, t, &tracks, client, ctx, active_id, &liked_ids);
+        }
+    }
+
+    fn render_search(&mut self, ui: &mut egui::Ui, client: &SoundCloudClient, ctx: &egui::Context) {
+        ui.label(RichText::new("Поиск").font(bold_font(28.0)).color(ON_SURFACE));
+        ui.add_space(14.0);
+
+        egui::Frame::none()
+            .fill(SURFACE_HIGH)
+            .rounding(Rounding::same(26.0))
+            .inner_margin(Margin::symmetric(16.0, 8.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (sr, _) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover());
+                    icons::draw_search(ui.painter(), sr.center(), 18.0, PRIMARY);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.search_query)
+                            .hint_text("Трек, исполнитель или жанр...")
+                            .frame(false)
+                            .desired_width((ui.available_width() - 100.0).max(160.0)),
+                    );
+                    if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                        || ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Найти").font(bold_font(13.5)).color(ON_PRIMARY),
+                                )
+                                .fill(PRIMARY)
+                                .rounding(Rounding::same(18.0)),
+                            )
+                            .clicked()
+                    {
+                        self.run_search();
+                    }
+                });
+            });
+
+        ui.add_space(18.0);
+        let (tracks, active_id, liked_ids) = {
+            let s = self.shared.lock().unwrap();
+            (
+                s.search_results.clone(),
+                s.playing_track.as_ref().map(|t| t.id),
+                s.liked_ids.clone(),
+            )
+        };
+        if tracks.is_empty() {
+            ui.label(
+                RichText::new("Введите запрос выше, чтобы найти музыку в SoundCloud.")
+                    .color(ON_SURFACE_VARIANT),
+            );
+        }
+        for t in &tracks {
+            self.render_track_row(ui, t, &tracks, client, ctx, active_id, &liked_ids);
+        }
+    }
+
+    fn render_library(&mut self, ui: &mut egui::Ui, client: &SoundCloudClient, ctx: &egui::Context) {
+        ui.label(RichText::new("Медиатека").font(bold_font(28.0)).color(ON_SURFACE));
+        ui.add_space(12.0);
+        if self.cfg.oauth_token.is_none() {
+            egui::Frame::none()
+                .fill(SURFACE_LOW)
+                .rounding(Rounding::same(20.0))
+                .inner_margin(Margin::same(24.0))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Войдите в аккаунт SoundCloud")
+                            .font(bold_font(16.0))
+                            .color(ON_SURFACE),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Вставьте OAuth-токен во вкладке «Настройки», чтобы видеть ваши лайки и плейлисты.")
+                            .color(ON_SURFACE_VARIANT),
+                    );
+                    ui.add_space(10.0);
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Открыть настройки").color(ON_PRIMARY).font(bold_font(13.5)))
+                                .fill(PRIMARY)
+                                .rounding(Rounding::same(18.0)),
+                        )
+                        .clicked()
+                    {
+                        self.tab = Tab::Settings;
+                    }
+                });
+            return;
+        }
+
+        // Segmented pills
         ui.horizontal(|ui| {
-            if ui.selectable_label(self.lib_tab == LibTab::Likes, "Лайки").clicked() {
-                self.lib_tab = LibTab::Likes;
-                self.load_likes();
-            }
-            if ui.selectable_label(self.lib_tab == LibTab::Playlists, "Плейлисты").clicked() {
-                self.lib_tab = LibTab::Playlists;
-                self.load_playlists();
+            for (lt, label) in [(LibTab::Likes, "Лайки"), (LibTab::Playlists, "Плейлисты")] {
+                let active = self.lib_tab == lt;
+                let btn = egui::Button::new(
+                    RichText::new(label)
+                        .color(if active { ON_PRIMARY_CONTAINER } else { ON_SURFACE_VARIANT })
+                        .font(if active { bold_font(13.5) } else { egui::FontId::proportional(13.5) }),
+                )
+                .fill(if active { PRIMARY_CONTAINER } else { SURFACE_HIGH })
+                .rounding(Rounding::same(20.0))
+                .min_size(vec2(120.0, 36.0));
+                if ui.add(btn).clicked() && !active {
+                    self.lib_tab = lt;
+                    if lt == LibTab::Likes {
+                        self.load_likes();
+                    } else {
+                        self.load_playlists();
+                    }
+                }
             }
         });
-        ui.add_space(10.0);
+
+        ui.add_space(14.0);
+        let (active_id, liked_ids) = {
+            let s = self.shared.lock().unwrap();
+            (s.playing_track.as_ref().map(|t| t.id), s.liked_ids.clone())
+        };
+
         match self.lib_tab {
             LibTab::Likes => {
                 let likes = self.shared.lock().unwrap().likes.clone();
                 if !likes.is_empty() {
                     ui.horizontal(|ui| {
-                        if ui.button("▶ Слушать всё").clicked() {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Слушать всё").font(bold_font(13.5)).color(ON_PRIMARY),
+                                )
+                                .fill(PRIMARY)
+                                .rounding(Rounding::same(20.0))
+                                .min_size(vec2(140.0, 38.0)),
+                            )
+                            .clicked()
+                        {
                             self.play_track(likes[0].clone(), likes.clone());
                         }
-                        if ui.button("🔀 Перемешать").clicked() {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Перемешать").font(bold_font(13.5)).color(ON_PRIMARY_CONTAINER),
+                                )
+                                .fill(SECONDARY_CONTAINER)
+                                .rounding(Rounding::same(20.0))
+                                .min_size(vec2(140.0, 38.0)),
+                            )
+                            .clicked()
+                        {
                             let mut shuffled = likes.clone();
                             shuffled.shuffle(&mut rand::thread_rng());
+                            self.shared.lock().unwrap().shuffle = true;
                             self.play_track(shuffled[0].clone(), shuffled);
                         }
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(12.0);
                 }
                 for t in &likes {
-                    self.render_track_row(ui, t, &likes);
+                    self.render_track_row(ui, t, &likes, client, ctx, active_id, &liked_ids);
                 }
             }
             LibTab::Playlists => {
                 let (pls, selected, sel_tracks) = {
                     let s = self.shared.lock().unwrap();
-                    (s.playlists.clone(), s.selected_playlist.clone(), s.selected_playlist_tracks.clone())
+                    (
+                        s.playlists.clone(),
+                        s.selected_playlist.clone(),
+                        s.selected_playlist_tracks.clone(),
+                    )
                 };
                 if let Some(p) = selected {
                     ui.horizontal(|ui| {
-                        if ui.button("← Назад").clicked() {
+                        if icons::icon_button(
+                            ui,
+                            36.0,
+                            SURFACE_HIGH,
+                            PRIMARY_CONTAINER,
+                            icons::draw_back,
+                            ON_SURFACE,
+                        )
+                        .clicked()
+                        {
                             self.shared.lock().unwrap().selected_playlist = None;
                         }
-                        ui.label(egui::RichText::new(&p.title).strong().color(PRIMARY));
+                        ui.label(RichText::new(&p.title).font(bold_font(20.0)).color(PRIMARY));
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(12.0);
                     for t in &sel_tracks {
-                        self.render_track_row(ui, t, &sel_tracks);
+                        self.render_track_row(ui, t, &sel_tracks, client, ctx, active_id, &liked_ids);
                     }
                 } else {
-                    for p in &pls {
-                        if ui.button(format!("📁 {} ({} тр.)", p.title, p.track_count)).clicked() {
-                            let c = self.client();
-                            let sh = self.shared.clone();
-                            let pc = p.clone();
-                            sh.lock().unwrap().selected_playlist = Some(pc.clone());
-                            self.rt.spawn(async move {
-                                if let Ok(tr) = c.playlist_tracks(pc.id).await {
-                                    sh.lock().unwrap().selected_playlist_tracks = tr;
-                                }
+                    ui.horizontal_wrapped(|ui| {
+                        for p in &pls {
+                            let (rect, resp) =
+                                ui.allocate_exact_size(vec2(176.0, 224.0), egui::Sense::click());
+                            ui.painter().rect_filled(
+                                rect,
+                                18.0,
+                                if resp.hovered() { SURFACE_HIGH } else { SURFACE_LOW },
+                            );
+                            let art_rect = Rect::from_min_size(rect.min + vec2(10.0, 10.0), vec2(156.0, 156.0));
+                            let tex_id = p.artwork_url.as_deref().and_then(|u| {
+                                self.covers.get_or_fetch(u, client, self.rt.handle(), ctx).map(|t| t.id())
                             });
+                            if let Some(tid) = tex_id {
+                                ui.painter().image(
+                                    tid,
+                                    art_rect,
+                                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            } else {
+                                ui.painter().rect_filled(art_rect, 14.0, SURFACE_HIGH);
+                                icons::draw_library(ui.painter(), art_rect.center(), 42.0, PRIMARY.linear_multiply(0.6));
+                            }
+                            ui.painter().text(
+                                pos2(rect.left() + 12.0, art_rect.bottom() + 16.0),
+                                egui::Align2::LEFT_CENTER,
+                                truncate_chars(&p.title, 20),
+                                bold_font(13.5),
+                                ON_SURFACE,
+                            );
+                            ui.painter().text(
+                                pos2(rect.left() + 12.0, art_rect.bottom() + 36.0),
+                                egui::Align2::LEFT_CENTER,
+                                format!("{} треков", p.track_count),
+                                egui::FontId::proportional(12.0),
+                                ON_SURFACE_VARIANT,
+                            );
+                            if resp.clicked() {
+                                let c = self.client();
+                                let sh = self.shared.clone();
+                                let pc = p.clone();
+                                sh.lock().unwrap().selected_playlist = Some(pc.clone());
+                                self.rt.spawn(async move {
+                                    if let Ok(tr) = c.playlist_tracks(pc.id).await {
+                                        sh.lock().unwrap().selected_playlist_tracks = tr;
+                                    }
+                                });
+                            }
+                            ui.add_space(10.0);
                         }
-                        ui.add_space(4.0);
-                    }
+                    });
                 }
             }
         }
     }
 
     fn render_settings(&mut self, ui: &mut egui::Ui) {
-        ui.heading(egui::RichText::new("Настройки").color(ON_SURFACE));
-        ui.add_space(10.0);
+        ui.label(RichText::new("Настройки").font(bold_font(28.0)).color(ON_SURFACE));
+        ui.add_space(14.0);
 
         // DPI Bypass Card
         egui::Frame::none()
             .fill(SURFACE_LOW)
-            .rounding(egui::Rounding::same(16.0))
-            .inner_margin(egui::Margin::same(16.0))
+            .rounding(Rounding::same(22.0))
+            .inner_margin(Margin::same(20.0))
             .show(ui, |ui| {
-                ui.label(egui::RichText::new("Обход DPI (все 22 стратегии soundiya)").color(PRIMARY).strong());
-                ui.add_space(6.0);
-                if ui.checkbox(&mut self.cfg.dpi_enabled, "Включить встроенный обход DPI").changed() {
-                    self.proxy.update_state(self.cfg.dpi_enabled, self.cfg.strategy.clone(), self.cfg.doh_enabled);
-                    self.cfg.save();
-                }
-                if ui.checkbox(&mut self.cfg.doh_enabled, "DNS-over-HTTPS (1.1.1.1 / 8.8.8.8)").changed() {
-                    self.proxy.update_state(self.cfg.dpi_enabled, self.cfg.strategy.clone(), self.cfg.doh_enabled);
-                    self.cfg.save();
-                }
-                ui.add_space(6.0);
-                egui::ComboBox::from_label("Стратегия")
+                ui.horizontal(|ui| {
+                    let (sr, _) = ui.allocate_exact_size(vec2(24.0, 24.0), egui::Sense::hover());
+                    icons::draw_shield(ui.painter(), sr.center(), 20.0, PRIMARY);
+                    ui.label(
+                        RichText::new("Обход DPI (все 22 стратегии soundiya)")
+                            .font(bold_font(17.0))
+                            .color(PRIMARY),
+                    );
+                });
+                ui.add_space(14.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Встроенный обход DPI").size(14.5));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if m3_switch(ui, &mut self.cfg.dpi_enabled).changed() {
+                            self.proxy.update_state(
+                                self.cfg.dpi_enabled,
+                                self.cfg.strategy.clone(),
+                                self.cfg.doh_enabled,
+                            );
+                            self.cfg.save();
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("DNS-over-HTTPS (1.1.1.1 / 8.8.8.8)").size(14.5));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if m3_switch(ui, &mut self.cfg.doh_enabled).changed() {
+                            self.proxy.update_state(
+                                self.cfg.dpi_enabled,
+                                self.cfg.strategy.clone(),
+                                self.cfg.doh_enabled,
+                            );
+                            self.cfg.save();
+                        }
+                    });
+                });
+                ui.add_space(12.0);
+                ui.label(RichText::new("Стратегия Flowseal/zapret").size(12.5).color(ON_SURFACE_VARIANT));
+                ui.add_space(4.0);
+                egui::ComboBox::from_id_salt("strategy_combo")
                     .selected_text(&self.cfg.strategy)
+                    .width(360.0)
                     .show_ui(ui, |ui| {
                         for (k, desc) in strategy::all_strategy_names() {
-                            if ui.selectable_value(&mut self.cfg.strategy, k.to_owned(), format!("{k} — {desc}")).changed() {
-                                self.proxy.update_state(self.cfg.dpi_enabled, self.cfg.strategy.clone(), self.cfg.doh_enabled);
+                            if ui
+                                .selectable_value(
+                                    &mut self.cfg.strategy,
+                                    k.to_owned(),
+                                    format!("{k} — {desc}"),
+                                )
+                                .changed()
+                            {
+                                self.proxy.update_state(
+                                    self.cfg.dpi_enabled,
+                                    self.cfg.strategy.clone(),
+                                    self.cfg.doh_enabled,
+                                );
                                 self.cfg.save();
                             }
                         }
                     });
-                ui.add_space(6.0);
-                ui.label("Внешний прокси (socks5:// или http://):");
-                if ui.text_edit_singleline(&mut self.cfg.upstream_proxy).changed() {
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new("Внешний прокси (socks5:// или http://)")
+                        .size(12.5)
+                        .color(ON_SURFACE_VARIANT),
+                );
+                ui.add_space(4.0);
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.cfg.upstream_proxy)
+                            .hint_text("Например: socks5://127.0.0.1:1080")
+                            .desired_width(360.0),
+                    )
+                    .changed()
+                {
                     self.cfg.save();
                 }
-                ui.add_space(8.0);
+                ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Проверить соединение").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Проверить соединение").font(bold_font(13.5)).color(ON_PRIMARY),
+                            )
+                            .fill(PRIMARY)
+                            .rounding(Rounding::same(18.0)),
+                        )
+                        .clicked()
+                    {
                         self.run_diag();
                     }
-                    if ui.button("Сбросить кэш").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Сбросить кэш").color(ON_PRIMARY_CONTAINER),
+                            )
+                            .fill(SURFACE_HIGH)
+                            .rounding(Rounding::same(18.0)),
+                        )
+                        .clicked()
+                    {
                         self.proxy.clear_cache();
+                        self.covers.clear();
                     }
                 });
                 let diag = self.shared.lock().unwrap().diag_log.clone();
-                for line in diag {
-                    ui.label(egui::RichText::new(line).color(ON_SURFACE_VARIANT).size(12.0));
+                if !diag.is_empty() {
+                    ui.add_space(12.0);
+                    egui::Frame::none()
+                        .fill(SURFACE_LOWEST)
+                        .rounding(Rounding::same(12.0))
+                        .inner_margin(Margin::same(12.0))
+                        .show(ui, |ui| {
+                            for line in diag {
+                                let col = if line.contains("OK") {
+                                    SUCCESS
+                                } else if line.contains("ОШИБКА") {
+                                    ERROR_RED
+                                } else {
+                                    ON_SURFACE_VARIANT
+                                };
+                                ui.label(RichText::new(line).color(col).size(12.5).monospace());
+                            }
+                        });
                 }
             });
 
-        ui.add_space(12.0);
+        ui.add_space(14.0);
 
         // Account Card
         egui::Frame::none()
             .fill(SURFACE_LOW)
-            .rounding(egui::Rounding::same(16.0))
-            .inner_margin(egui::Margin::same(16.0))
+            .rounding(Rounding::same(22.0))
+            .inner_margin(Margin::same(20.0))
             .show(ui, |ui| {
-                ui.label(egui::RichText::new("Аккаунт SoundCloud").color(PRIMARY).strong());
-                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Аккаунт SoundCloud")
+                        .font(bold_font(17.0))
+                        .color(PRIMARY),
+                );
+                ui.add_space(10.0);
                 if let Some(u) = self.cfg.cached_username.clone() {
-                    ui.label(format!("Вы вошли как: {u}"));
-                    if ui.button("Выйти").clicked() {
+                    ui.label(RichText::new(format!("Вы вошли как: {u}")).size(14.5).color(ON_SURFACE));
+                    ui.add_space(8.0);
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Выйти").color(ERROR_RED))
+                                .fill(SURFACE_HIGH)
+                                .rounding(Rounding::same(18.0)),
+                        )
+                        .clicked()
+                    {
                         self.cfg.oauth_token = None;
                         self.cfg.cached_username = None;
                         self.cfg.save();
+                        self.shared.lock().unwrap().username = None;
                     }
                 } else {
-                    ui.label("Вставьте OAuth-токен (2-... или eyJ...) или cURL:");
-                    ui.text_edit_singleline(&mut self.token_input);
+                    ui.label(
+                        RichText::new("Вставьте OAuth-токен (2-... или eyJ...) или cURL из браузера:")
+                            .color(ON_SURFACE_VARIANT),
+                    );
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.token_input)
+                            .desired_width(460.0)
+                            .hint_text("2-123456-7890..."),
+                    );
+                    ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Войти").clicked() {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Войти").font(bold_font(13.5)).color(ON_PRIMARY),
+                                )
+                                .fill(PRIMARY)
+                                .rounding(Rounding::same(18.0)),
+                            )
+                            .clicked()
+                        {
                             if let Some(tok) = clean_token(&self.token_input) {
                                 self.cfg.oauth_token = Some(tok);
                                 self.cfg.save();
@@ -668,12 +1387,24 @@ impl ShadowCloudDesktop {
                                             s.username = Some(name.clone());
                                             s.status = format!("Вы вошли как {name}");
                                         }
-                                        Err(e) => sh.lock().unwrap().status = format!("Токен отклонён: {e}"),
+                                        Err(e) => {
+                                            sh.lock().unwrap().status =
+                                                format!("Токен отклонён: {e}");
+                                        }
                                     }
                                 });
                             }
                         }
-                        if ui.button("Открыть SoundCloud").clicked() {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Открыть SoundCloud").color(ON_PRIMARY_CONTAINER),
+                                )
+                                .fill(SURFACE_HIGH)
+                                .rounding(Rounding::same(18.0)),
+                            )
+                            .clicked()
+                        {
                             let _ = open::that("https://soundcloud.com/");
                         }
                     });
@@ -682,12 +1413,27 @@ impl ShadowCloudDesktop {
     }
 }
 
+fn fmt_sec(sec: u64) -> String {
+    format!("{}:{:02}", sec / 60, sec % 60)
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    let mut chars = s.chars();
+    let out: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        format!("{out}…")
+    } else {
+        out
+    }
+}
+
 fn main() -> eframe::Result<()> {
     env_logger::init();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("ShadowCloud")
-            .with_inner_size([1080.0, 720.0]),
+            .with_inner_size([1180.0, 760.0])
+            .with_min_inner_size([860.0, 560.0]),
         ..Default::default()
     };
     eframe::run_native(

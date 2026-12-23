@@ -9,6 +9,8 @@ pub struct AudioPlayer {
     pub volume: f32,
 }
 
+use std::time::Duration;
+
 impl AudioPlayer {
     pub fn new(volume: f32) -> Self {
         let (stream, handle) = match OutputStream::try_default() {
@@ -72,6 +74,34 @@ impl AudioPlayer {
     pub fn stop(&self) {
         if let Some(old) = self.sink.lock().unwrap().take() {
             old.stop();
+        }
+    }
+
+    pub fn position(&self) -> Duration {
+        self.sink
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.get_pos())
+            .unwrap_or(Duration::ZERO)
+    }
+
+    pub fn has_track(&self) -> bool {
+        self.sink.lock().unwrap().is_some()
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.sink
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.empty())
+            .unwrap_or(false)
+    }
+
+    pub fn try_seek(&self, pos: Duration) {
+        if let Some(sink) = self.sink.lock().unwrap().as_ref() {
+            let _ = sink.try_seek(pos);
         }
     }
 }
