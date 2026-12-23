@@ -45,20 +45,20 @@ jobs:
           path: ShadowCloud-android.apk
 
   desktop:
-    name: Desktop (${{ matrix.artifact_name }})
+    name: Desktop (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
-            artifact_name: ShadowCloud-windows-x64.exe
+            label: Windows (Portable + Installer)
             bin_path: desktop/target/release/shadowcloud.exe
           - os: ubuntu-latest
-            artifact_name: ShadowCloud-linux-x64
+            label: Linux x64
             bin_path: desktop/target/release/shadowcloud
           - os: macos-latest
-            artifact_name: ShadowCloud-macos-arm64
+            label: macOS arm64
             bin_path: desktop/target/release/shadowcloud
     steps:
       - uses: actions/checkout@v4
@@ -81,14 +81,35 @@ jobs:
         working-directory: desktop
         run: cargo build --release
 
-      - name: Stage binary
-        shell: bash
-        run: cp "${{ matrix.bin_path }}" "${{ matrix.artifact_name }}"
+      - name: Stage Windows Portable + Build Inno Setup Installer
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path staged | Out-Null
+          Copy-Item "desktop/target/release/shadowcloud.exe" "staged/ShadowCloud-windows-portable.exe" -Force
+          choco install innosetup -y --no-progress
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          $ver = "${{ github.ref_name }}".TrimStart('v', 'V')
+          if ([string]::IsNullOrWhiteSpace($ver) -or $ver -eq "main") { $ver = "1.1.0" }
+          & $iscc "/DMyAppVersion=$ver" "desktop\installer\ShadowCloud.iss"
+          Copy-Item "desktop/installer/output/ShadowCloud-windows-setup.exe" "staged/ShadowCloud-windows-setup.exe" -Force
+
+      - name: Stage Linux binary
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          mkdir -p staged
+          cp desktop/target/release/shadowcloud staged/ShadowCloud-linux-x64
+
+      - name: Stage macOS binary
+        if: matrix.os == 'macos-latest'
+        run: |
+          mkdir -p staged
+          cp desktop/target/release/shadowcloud staged/ShadowCloud-macos-arm64
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact_name }}
-          path: ${{ matrix.artifact_name }}
+          name: desktop-${{ matrix.os }}
+          path: staged/*
 
   release:
     name: Publish GitHub Release

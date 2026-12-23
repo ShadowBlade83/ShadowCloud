@@ -1,3 +1,5 @@
+#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
+
 mod app_icon;
 mod auth;
 mod bypass;
@@ -8,6 +10,7 @@ mod player;
 mod soundcloud;
 mod strategy;
 mod theme;
+mod updater;
 
 use bypass::{BypassProxy, BypassState};
 use config::AppConfig;
@@ -60,6 +63,10 @@ struct SharedData {
     pending_audio: Option<(Track, Vec<u8>)>,
     shuffle: bool,
     auth_result: Option<(String, Option<String>, u64, String)>,
+    update_available: Option<updater::UpdateInfo>,
+    update_status: String,
+    update_busy: bool,
+    should_exit_for_update: bool,
 }
 
 struct ShadowCloudDesktop {
@@ -77,6 +84,7 @@ struct ShadowCloudDesktop {
     token_input: String,
     pkce_verifier: Option<String>,
     auth_code_input: String,
+    now_playing_open: bool,
 }
 
 impl ShadowCloudDesktop {
@@ -118,12 +126,14 @@ impl ShadowCloudDesktop {
             token_input: String::new(),
             pkce_verifier: None,
             auth_code_input: String::new(),
+            now_playing_open: false,
         };
         app.load_charts();
         if app.cfg.oauth_token.is_some() {
             app.load_likes();
             app.load_stream();
         }
+        app.check_updates_async();
         app
     }
 
@@ -270,6 +280,50 @@ impl ShadowCloudDesktop {
         if let Some((t, q)) = next {
             self.play_track(t, q);
         }
+    }
+
+    fn check_updates_async(&self) {
+        let sh = self.shared.clone();
+        self.rt.spawn(async move {
+            match updater::check_for_update().await {
+                Ok(Some(info)) => {
+                    let mut s = sh.lock().unwrap();
+                    s.update_status = format!("Доступно обновление v{}", info.version);
+                    s.update_available = Some(info);
+                }
+                Ok(None) => {
+                    let mut s = sh.lock().unwrap();
+                    s.update_status = format!("Установлена последняя версия (v{})", updater::CURRENT_VERSION);
+                }
+                Err(e) => {
+                    sh.lock().unwrap().update_status = format!("Не удалось проверить обновления: {e}");
+                }
+            }
+        });
+    }
+
+    fn install_update_async(&self, info: updater::UpdateInfo) {
+        let sh = self.shared.clone();
+        {
+            let mut s = sh.lock().unwrap();
+            s.update_busy = true;
+            s.update_status = format!("Скачиваю {}...", info.asset_name);
+        }
+        self.rt.spawn(async move {
+            match updater::download_and_launch_update(&info).await {
+                Ok(_) => {
+                    let mut s = sh.lock().unwrap();
+                    s.update_busy = false;
+                    s.update_status = "Обновление запущено — перезапуск...".into();
+                    s.should_exit_for_update = true;
+                }
+                Err(e) => {
+                    let mut s = sh.lock().unwrap();
+                    s.update_busy = false;
+                    s.update_status = format!("Ошибка обновления: {e}");
+                }
+            }
+        });
     }
 
     fn load_stream(&self) {
@@ -557,25 +611,33 @@ impl eframe::App for ShadowCloudDesktop {
                     .rounding(Rounding::same(22.0))
                     .inner_margin(Margin::symmetric(16.0, 8.0))
                     .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         let total_w = ui.available_width();
                         let bar_h = 60.0;
-                        let left_w = (total_w * 0.28).clamp(190.0, 290.0);
-                        let right_w = 156.0;
+                        let left_w = (total_w * 0.28).clamp(200.0, 320.0);
+                        let right_w = 188.0;
                         let center_w = (total_w - left_w - right_w - 16.0).max(200.0);
 
                         ui.horizontal_centered(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
 
-                            // 1) Left: Cover + Title/Artist + Like
+                            // 1) Left: Cover + Title/Artist (clickable to expand full player!) + Like
                             ui.allocate_ui_with_layout(
                                 vec2(left_w, bar_h),
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
                                     let art = playing_track.as_ref().and_then(|t| t.artwork_url.as_deref());
-                                    self.draw_artwork(ui, art, 48.0, 12.0, &client, ctx);
+                                    let art_rect = self.draw_artwork(ui, art, 48.0, 12.0, &client, ctx);
+                                    if playing_track.is_some()
+                                        && ui
+                                            .interact(art_rect, ui.id().with("expand_art"), egui::Sense::click())
+                                            .clicked()
+                                    {
+                                        self.now_playing_open = !self.now_playing_open;
+                                    }
                                     ui.add_space(4.0);
                                     let text_w = (left_w - 94.0).max(60.0);
-                                    ui.allocate_ui_with_layout(
+                                    let text_resp = ui.allocate_ui_with_layout(
                                         vec2(text_w, 46.0),
                                         Layout::top_down(Align::LEFT),
                                         |ui| {
@@ -609,6 +671,17 @@ impl eframe::App for ShadowCloudDesktop {
                                             }
                                         },
                                     );
+                                    if playing_track.is_some()
+                                        && ui
+                                            .interact(
+                                                text_resp.response.rect,
+                                                ui.id().with("expand_txt"),
+                                                egui::Sense::click(),
+                                            )
+                                            .clicked()
+                                    {
+                                        self.now_playing_open = !self.now_playing_open;
+                                    }
                                     if let Some(t) = &playing_track {
                                         if self.cfg.oauth_token.is_some() {
                                             let liked = liked_ids.contains(&t.id);
@@ -743,18 +816,35 @@ impl eframe::App for ShadowCloudDesktop {
                                 },
                             );
 
-                            // 3) Right: Volume icon + sleek M3 volume bar
+                            // 3) Right: Expand button + Volume icon + sleek M3 volume bar
                             ui.allocate_ui_with_layout(
                                 vec2(right_w, bar_h),
                                 Layout::right_to_left(Align::Center),
                                 |ui| {
-                                    ui.add_space(4.0);
-                                    if let Some(v) = m3_bar(ui, 98.0, self.player.volume) {
+                                    if playing_track.is_some() {
+                                        let expand_label = if self.now_playing_open { "v" } else { "^" };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(expand_label).font(bold_font(13.0)).color(PRIMARY),
+                                                )
+                                                .fill(SURFACE_HIGHEST)
+                                                .rounding(Rounding::same(14.0))
+                                                .min_size(vec2(26.0, 26.0)),
+                                            )
+                                            .on_hover_text("Развернуть плеер")
+                                            .clicked()
+                                        {
+                                            self.now_playing_open = !self.now_playing_open;
+                                        }
+                                    }
+                                    ui.add_space(2.0);
+                                    if let Some(v) = m3_bar(ui, 92.0, self.player.volume) {
                                         self.player.set_volume(v);
                                         self.cfg.volume = v;
                                         self.cfg.save();
                                     }
-                                    ui.add_space(4.0);
+                                    ui.add_space(2.0);
                                     let (vr, _) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover());
                                     icons::draw_volume(ui.painter(), vr.center(), 18.0, ON_SURFACE_VARIANT);
                                 },
@@ -763,16 +853,63 @@ impl eframe::App for ShadowCloudDesktop {
                     });
             });
 
-        // Main Content Area
+        // Exit cleanly if updater launched an installer/replacement script
+        if self.shared.lock().unwrap().should_exit_for_update {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
+        // Main Content Area (or Full-Window Now Playing overlay)
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(BG).inner_margin(Margin::symmetric(24.0, 20.0)))
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.tab {
-                    Tab::Home => self.render_home(ui, &client, ctx),
-                    Tab::Search => self.render_search(ui, &client, ctx),
-                    Tab::Library => self.render_library(ui, &client, ctx),
-                    Tab::Settings => self.render_settings(ui),
-                });
+                // Sleek update banner if a newer GitHub Release exists
+                let (upd_opt, upd_busy) = {
+                    let s = self.shared.lock().unwrap();
+                    (s.update_available.clone(), s.update_busy)
+                };
+                if let Some(upd) = upd_opt {
+                    egui::Frame::none()
+                        .fill(PRIMARY_CONTAINER)
+                        .rounding(Rounding::same(16.0))
+                        .inner_margin(Margin::symmetric(16.0, 10.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("Доступно обновление v{}", upd.version))
+                                        .font(bold_font(13.5))
+                                        .color(ON_PRIMARY_CONTAINER),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let lbl = if upd_busy { "Скачиваю..." } else { "Обновить" };
+                                    if ui
+                                        .add_enabled(
+                                            !upd_busy,
+                                            egui::Button::new(RichText::new(lbl).font(bold_font(13.0)).color(ON_PRIMARY))
+                                                .fill(PRIMARY)
+                                                .rounding(Rounding::same(16.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.install_update_async(upd);
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(10.0);
+                }
+
+                if self.now_playing_open {
+                    self.render_now_playing_fullscreen(ui, &client, ctx);
+                } else {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.tab {
+                        Tab::Home => self.render_home(ui, &client, ctx),
+                        Tab::Search => self.render_search(ui, &client, ctx),
+                        Tab::Library => self.render_library(ui, &client, ctx),
+                        Tab::Settings => self.render_settings(ui),
+                    });
+                }
             });
     }
 }
@@ -1319,8 +1456,196 @@ impl ShadowCloudDesktop {
         }
     }
 
+    fn render_now_playing_fullscreen(
+        &mut self,
+        ui: &mut egui::Ui,
+        client: &SoundCloudClient,
+        ctx: &egui::Context,
+    ) {
+        let (playing_track, liked_ids, shuffle) = {
+            let s = self.shared.lock().unwrap();
+            (s.playing_track.clone(), s.liked_ids.clone(), s.shuffle)
+        };
+        let Some(track) = playing_track else {
+            self.now_playing_open = false;
+            return;
+        };
+
+        // Top bar with collapse button
+        ui.horizontal(|ui| {
+            if icons::icon_button(
+                ui,
+                38.0,
+                SURFACE_HIGH,
+                PRIMARY_CONTAINER,
+                icons::draw_back,
+                ON_SURFACE,
+            )
+            .clicked()
+            {
+                self.now_playing_open = false;
+            }
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("СЕЙЧАС ИГРАЕТ")
+                    .font(bold_font(12.5))
+                    .color(PRIMARY),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.cfg.oauth_token.is_some() {
+                    let liked = liked_ids.contains(&track.id);
+                    if icons::icon_button(
+                        ui,
+                        38.0,
+                        SURFACE_HIGH,
+                        PRIMARY_CONTAINER,
+                        |p, c, s, col| icons::draw_heart(p, c, s, col, liked),
+                        if liked { HEART_RED } else { ON_SURFACE_VARIANT },
+                    )
+                    .clicked()
+                    {
+                        self.toggle_like(track.id);
+                    }
+                }
+            });
+        });
+
+        let avail_h = ui.available_height();
+        let art_size = (avail_h * 0.50).clamp(180.0, 340.0);
+        ui.add_space(((avail_h - art_size - 210.0) * 0.35).max(12.0));
+
+        ui.vertical_centered(|ui| {
+            // Big centered album art with soft purple frame
+            let art_rect = self.draw_artwork(ui, track.artwork_url.as_deref(), art_size, 24.0, client, ctx);
+            ui.painter()
+                .rect_stroke(art_rect, 24.0, Stroke::new(2.0_f32, PRIMARY.linear_multiply(0.35)));
+
+            ui.add_space(20.0);
+            ui.label(RichText::new(&track.title).font(bold_font(24.0)).color(ON_SURFACE));
+            ui.add_space(4.0);
+            ui.label(RichText::new(&track.artist).size(15.5).color(PRIMARY));
+
+            ui.add_space(20.0);
+            let total_s = (track.duration_ms as f32 / 1000.0).max(1.0);
+            let pos_s = self.player.position().as_secs_f32().min(total_s);
+            let bar_w = (ui.available_width() * 0.68).clamp(240.0, 560.0);
+            if let Some(new_val) = m3_bar(ui, bar_w, pos_s / total_s) {
+                self.player.try_seek(Duration::from_secs_f32(new_val * total_s));
+            }
+            ui.allocate_ui_with_layout(vec2(bar_w, 18.0), Layout::left_to_right(Align::Center), |ui| {
+                ui.label(RichText::new(fmt_sec(pos_s as u64)).size(12.0).color(ON_SURFACE_VARIANT));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(fmt_sec(total_s as u64)).size(12.0).color(ON_SURFACE_VARIANT));
+                });
+            });
+
+            ui.add_space(16.0);
+            let row_w = 40.0 + 48.0 + 64.0 + 48.0 + 36.0;
+            ui.allocate_ui_with_layout(vec2(row_w, 68.0), Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                if icons::icon_button(
+                    ui,
+                    40.0,
+                    Color32::TRANSPARENT,
+                    SURFACE_HIGH,
+                    icons::draw_shuffle,
+                    if shuffle { PRIMARY } else { ON_SURFACE_VARIANT },
+                )
+                .clicked()
+                {
+                    let mut s = self.shared.lock().unwrap();
+                    s.shuffle = !s.shuffle;
+                }
+                if icons::icon_button(ui, 48.0, SURFACE_HIGH, PRIMARY_CONTAINER, icons::draw_prev, ON_SURFACE).clicked() {
+                    self.play_offset(-1);
+                }
+                let paused = self.player.is_paused();
+                if icons::icon_button(
+                    ui,
+                    64.0,
+                    PRIMARY,
+                    ON_PRIMARY_CONTAINER,
+                    if paused { icons::draw_play } else { icons::draw_pause },
+                    ON_PRIMARY,
+                )
+                .clicked()
+                {
+                    self.player.toggle_pause();
+                }
+                if icons::icon_button(ui, 48.0, SURFACE_HIGH, PRIMARY_CONTAINER, icons::draw_next, ON_SURFACE).clicked() {
+                    self.play_offset(1);
+                }
+            });
+        });
+    }
+
     fn render_settings(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Настройки").font(bold_font(28.0)).color(ON_SURFACE));
+        ui.add_space(14.0);
+
+        // Updates Card
+        egui::Frame::none()
+            .fill(SURFACE_LOW)
+            .rounding(Rounding::same(22.0))
+            .inner_margin(Margin::same(20.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let edition = if updater::is_installer_build() {
+                    "Installer"
+                } else {
+                    "Portable"
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "Обновления — v{} ({edition})",
+                        updater::CURRENT_VERSION
+                    ))
+                    .font(bold_font(17.0))
+                    .color(PRIMARY),
+                );
+                ui.add_space(6.0);
+                let (upd_opt, upd_status, upd_busy) = {
+                    let s = self.shared.lock().unwrap();
+                    (s.update_available.clone(), s.update_status.clone(), s.update_busy)
+                };
+                if !upd_status.is_empty() {
+                    ui.label(RichText::new(&upd_status).color(ON_SURFACE_VARIANT).size(13.0));
+                    ui.add_space(8.0);
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Проверить обновления").color(ON_PRIMARY_CONTAINER),
+                            )
+                            .fill(SURFACE_HIGH)
+                            .rounding(Rounding::same(18.0)),
+                        )
+                        .clicked()
+                    {
+                        self.check_updates_async();
+                    }
+                    if let Some(upd) = upd_opt {
+                        let lbl = if upd_busy {
+                            "Скачиваю...".to_owned()
+                        } else {
+                            format!("Обновить до v{}", upd.version)
+                        };
+                        if ui
+                            .add_enabled(
+                                !upd_busy,
+                                egui::Button::new(RichText::new(lbl).font(bold_font(13.5)).color(ON_PRIMARY))
+                                    .fill(PRIMARY)
+                                    .rounding(Rounding::same(18.0)),
+                            )
+                            .clicked()
+                        {
+                            self.install_update_async(upd);
+                        }
+                    }
+                });
+            });
+
         ui.add_space(14.0);
 
         // DPI Bypass Card
@@ -1684,7 +2009,23 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn maybe_alloc_debug_console() {
+    if std::env::args().any(|a| a == "--debug") {
+        extern "system" {
+            fn AllocConsole() -> i32;
+        }
+        unsafe {
+            let _ = AllocConsole();
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn maybe_alloc_debug_console() {}
+
 fn main() -> eframe::Result<()> {
+    maybe_alloc_debug_console();
     env_logger::init();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

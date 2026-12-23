@@ -68,8 +68,12 @@ import com.shadowcloud.app.data.DEFAULT_BYPASS_DOMAINS
 import com.shadowcloud.app.data.DiagnosticResult
 import com.shadowcloud.app.data.DpiStrategy
 import com.shadowcloud.app.data.ThemeMode
+import com.shadowcloud.app.BuildConfig
+import com.shadowcloud.app.network.AppUpdate
 import com.shadowcloud.app.network.DpiBypassProxy
 import com.shadowcloud.app.network.SoundCloudClient
+import com.shadowcloud.app.network.UpdateChecker
+import androidx.compose.material.icons.rounded.SystemUpdate
 import com.shadowcloud.app.ui.components.ArtworkBox
 import kotlinx.coroutines.launch
 
@@ -108,6 +112,12 @@ fun SettingsScreen(
         mutableStateOf(settings.upstreamProxy)
     }
 
+    val ctx = LocalContext.current
+    var checkingUpdate by remember { mutableStateOf(false) }
+    var installingUpdate by remember { mutableStateOf(false) }
+    var availableUpdate by remember { mutableStateOf<AppUpdate?>(null) }
+    var updateStatus by remember { mutableStateOf("") }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
@@ -119,6 +129,74 @@ fun SettingsScreen(
                 style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.ExtraBold)
             )
             Spacer(Modifier.height(4.dp))
+        }
+
+        // Updates Card (GitHub Releases auto-updater)
+        item {
+            SettingsCard(title = "Обновления (v${BuildConfig.VERSION_NAME})", icon = Icons.Rounded.SystemUpdate) {
+                if (updateStatus.isNotEmpty()) {
+                    Text(
+                        text = updateStatus,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(8.dp))
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilledTonalButton(
+                        enabled = !checkingUpdate && !installingUpdate,
+                        onClick = {
+                            checkingUpdate = true
+                            updateStatus = "Проверяю обновления..."
+                            scope.launch {
+                                UpdateChecker.checkForUpdate()
+                                    .onSuccess { upd ->
+                                        availableUpdate = upd
+                                        updateStatus = if (upd != null) {
+                                            "Доступно обновление v${upd.version}"
+                                        } else {
+                                            "Установлена последняя версия"
+                                        }
+                                    }
+                                    .onFailure { e ->
+                                        updateStatus = "Ошибка проверки: ${e.message}"
+                                    }
+                                checkingUpdate = false
+                            }
+                        }
+                    ) {
+                        if (checkingUpdate) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        Text("Проверить")
+                    }
+                    availableUpdate?.let { upd ->
+                        Button(
+                            enabled = !installingUpdate,
+                            onClick = {
+                                installingUpdate = true
+                                updateStatus = "Скачиваю ${upd.assetName}..."
+                                scope.launch {
+                                    UpdateChecker.downloadAndInstall(ctx, upd)
+                                        .onSuccess { updateStatus = "Запуск установщика..." }
+                                        .onFailure { e -> updateStatus = e.message ?: "Ошибка обновления" }
+                                    installingUpdate = false
+                                }
+                            }
+                        ) {
+                            if (installingUpdate) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            Text("Обновить v${upd.version}")
+                        }
+                    }
+                }
+            }
         }
 
         // Account Card
