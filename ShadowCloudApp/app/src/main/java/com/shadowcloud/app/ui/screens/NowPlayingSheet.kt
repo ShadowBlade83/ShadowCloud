@@ -2,6 +2,7 @@ package com.shadowcloud.app.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -24,11 +26,11 @@ import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.DragHandle
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.LibraryAdd
-import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.QueueMusic
@@ -59,10 +61,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -92,6 +100,7 @@ fun NowPlayingSheet(
     onAddToPlaylist: (Track) -> Unit = {},
     onJumpToIndex: (Int) -> Unit,
     onMoveQueueItem: (Int, Int) -> Unit = { _, _ -> },
+    onShuffleQueue: () -> Unit = {},
     onRemoveFromQueue: (Int) -> Unit,
     onClearQueue: () -> Unit,
     onStartRadio: (Track) -> Unit,
@@ -390,6 +399,13 @@ fun NowPlayingSheet(
 
     if (showQueue) {
         ModalBottomSheet(onDismissRequest = { showQueue = false }) {
+            val listState = rememberLazyListState()
+            val haptic = LocalHapticFeedback.current
+            var draggedIndex by remember { mutableStateOf<Int?>(null) }
+            var dragOffsetY by remember { mutableFloatStateOf(0f) }
+            val currentQueueSize by rememberUpdatedState(state.queue.size)
+            val currentMoveItem by rememberUpdatedState(onMoveQueueItem)
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -400,19 +416,107 @@ fun NowPlayingSheet(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text("Очередь (${state.queue.size})", style = MaterialTheme.typography.titleLarge)
-                    IconButton(onClick = onClearQueue) {
-                        Icon(Icons.Rounded.DeleteSweep, contentDescription = "Clear queue")
+                    Column {
+                        Text("Очередь (${state.queue.size})", style = MaterialTheme.typography.titleLarge)
+                        Text(
+                            "Удерживайте трек, чтобы перетащить",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = onShuffleQueue, enabled = state.queue.size > 1) {
+                            Icon(
+                                Icons.Rounded.Shuffle,
+                                contentDescription = "Перемешать очередь",
+                                tint = if (state.queue.size > 1) MaterialTheme.colorScheme.primary
+                                       else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        IconButton(onClick = onClearQueue) {
+                            Icon(Icons.Rounded.DeleteSweep, contentDescription = "Clear queue")
+                        }
                     }
                 }
                 Spacer(Modifier.height(8.dp))
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(380.dp)
+                        .pointerInput(Unit) {
+                            detectDragGesturesAfterLongPress(
+                                onDragStart = { offset ->
+                                    val hit = listState.layoutInfo.visibleItemsInfo.firstOrNull { item ->
+                                        offset.y.toInt() in item.offset..(item.offset + item.size)
+                                    }
+                                    if (hit != null && hit.index in 0 until currentQueueSize) {
+                                        draggedIndex = hit.index
+                                        dragOffsetY = 0f
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    }
+                                },
+                                onDragEnd = {
+                                    draggedIndex = null
+                                    dragOffsetY = 0f
+                                },
+                                onDragCancel = {
+                                    draggedIndex = null
+                                    dragOffsetY = 0f
+                                },
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    val curIdx = draggedIndex ?: return@detectDragGesturesAfterLongPress
+                                    dragOffsetY += dragAmount.y
+
+                                    val visible = listState.layoutInfo.visibleItemsInfo
+                                    val curItem = visible.firstOrNull { it.index == curIdx }
+                                        ?: return@detectDragGesturesAfterLongPress
+                                    val itemCenterY = curItem.offset + curItem.size / 2f + dragOffsetY
+
+                                    val target = visible.firstOrNull { other ->
+                                        other.index != curIdx &&
+                                            other.index in 0 until currentQueueSize &&
+                                            itemCenterY.toInt() in other.offset..(other.offset + other.size)
+                                    }
+                                    if (target != null) {
+                                        val delta = target.offset - curItem.offset
+                                        currentMoveItem(curIdx, target.index)
+                                        draggedIndex = target.index
+                                        dragOffsetY -= delta
+                                    }
+                                }
+                            )
+                        }
                 ) {
                     itemsIndexed(state.queue) { idx, t ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        val isDragging = draggedIndex == idx
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .zIndex(if (isDragging) 1f else 0f)
+                                .graphicsLayer {
+                                    translationY = if (isDragging) dragOffsetY else 0f
+                                    scaleX = if (isDragging) 1.02f else 1f
+                                    scaleY = if (isDragging) 1.02f else 1f
+                                    alpha = if (isDragging) 0.92f else 1f
+                                    shadowElevation = if (isDragging) 12f else 0f
+                                }
+                                .background(
+                                    if (isDragging) MaterialTheme.colorScheme.surfaceContainerHigh
+                                    else MaterialTheme.colorScheme.surface.copy(alpha = 0f),
+                                    RoundedCornerShape(12.dp)
+                                )
+                        ) {
+                            Icon(
+                                Icons.Rounded.DragHandle,
+                                contentDescription = "Перетащить",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier
+                                    .padding(start = 4.dp, end = 2.dp)
+                                    .size(20.dp)
+                            )
                             Box(modifier = Modifier.weight(1f)) {
                                 TrackListItem(
                                     track = t,
@@ -420,42 +524,16 @@ fun NowPlayingSheet(
                                     onClick = { onJumpToIndex(idx) }
                                 )
                             }
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (idx > 0) {
-                                    IconButton(
-                                        onClick = { onMoveQueueItem(idx, idx - 1) },
-                                        modifier = Modifier.size(32.dp)
-                                    ) {
-                                        Icon(
-                                            Icons.Rounded.KeyboardArrowUp,
-                                            contentDescription = "Вверх",
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                }
-                                if (idx < state.queue.lastIndex) {
-                                    IconButton(
-                                        onClick = { onMoveQueueItem(idx, idx + 1) },
-                                        modifier = Modifier.size(32.dp)
-                                    ) {
-                                        Icon(
-                                            Icons.Rounded.KeyboardArrowDown,
-                                            contentDescription = "Вниз",
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                }
-                                if (idx != state.currentIndex) {
-                                    IconButton(
-                                        onClick = { onRemoveFromQueue(idx) },
-                                        modifier = Modifier.size(32.dp)
-                                    ) {
-                                        Icon(
-                                            Icons.Rounded.Close,
-                                            contentDescription = "Remove",
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
+                            if (idx != state.currentIndex) {
+                                IconButton(
+                                    onClick = { onRemoveFromQueue(idx) },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Close,
+                                        contentDescription = "Remove",
+                                        modifier = Modifier.size(18.dp)
+                                    )
                                 }
                             }
                         }

@@ -186,6 +186,21 @@ class PlayerController(
         }
     }
 
+    fun shuffleQueue() {
+        _state.update { st ->
+            if (st.queue.size <= 1) return@update st
+            val curIdx = st.currentIndex.takeIf { it in st.queue.indices }
+            if (curIdx != null) {
+                val current = st.queue[curIdx]
+                val rest = st.queue.toMutableList().also { it.removeAt(curIdx) }
+                rest.shuffle()
+                st.copy(queue = listOf(current) + rest, currentIndex = 0, shuffle = true)
+            } else {
+                st.copy(queue = st.queue.shuffled(), currentIndex = 0, shuffle = true)
+            }
+        }
+    }
+
     fun clearQueue() {
         val current = _state.value.currentTrack
         if (current != null) {

@@ -538,6 +538,7 @@ private fun ShadowCloudRoot(
             onAddToPlaylist = { trackToAddToPlaylist = it },
             onJumpToIndex = { app.playerController.jumpToIndex(it) },
             onMoveQueueItem = { from, to -> app.playerController.moveQueueItem(from, to) },
+            onShuffleQueue = { app.playerController.shuffleQueue() },
             onRemoveFromQueue = { app.playerController.removeFromQueue(it) },
             onClearQueue = { app.playerController.clearQueue() },
             onStartRadio = ::handleStartRadio,
