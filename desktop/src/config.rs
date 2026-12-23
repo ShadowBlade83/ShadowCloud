@@ -35,6 +35,14 @@ pub struct AppConfig {
     pub cached_username: Option<String>,
     pub client_id: String,
     pub volume: f32,
+    #[serde(default = "default_ui_style")]
+    pub ui_style: String,
+    #[serde(default)]
+    pub local_likes: Vec<crate::soundcloud::Track>,
+}
+
+fn default_ui_style() -> String {
+    "material".into()
 }
 
 impl Default for AppConfig {
@@ -51,6 +59,8 @@ impl Default for AppConfig {
             cached_username: None,
             client_id: "SSdQ80vM8nLPhbDBylHl2JFK6ElhBr9B".into(),
             volume: 0.85,
+            ui_style: default_ui_style(),
+            local_likes: Vec::new(),
         }
     }
 }

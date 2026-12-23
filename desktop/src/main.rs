@@ -107,8 +107,13 @@ impl ShadowCloudDesktop {
         )
         .expect("bypass proxy");
         let player = AudioPlayer::new(cfg.volume);
+        // Pre-seed liked_ids from local likes so hearts stay lit offline / without account
+        let mut init_liked: HashSet<u64> = cfg.local_likes.iter().map(|t| t.id).collect();
+        init_liked.extend(std::iter::empty::<u64>());
         let shared = Arc::new(Mutex::new(SharedData {
             username: cfg.cached_username.clone(),
+            liked_ids: init_liked,
+            likes: cfg.local_likes.clone(),
             status: format!("DPI прокси 127.0.0.1:{}", proxy.port),
             ..Default::default()
         }));
@@ -438,32 +443,50 @@ impl ShadowCloudDesktop {
         });
     }
 
-    fn toggle_like(&self, track_id: u64) {
+    fn toggle_like(&mut self, track_id: u64) {
+        let already = self.cfg.local_likes.iter().any(|t| t.id == track_id);
+        let maybe_track = {
+            let s = self.shared.lock().unwrap();
+            s.charts
+                .iter()
+                .chain(s.search_results.iter())
+                .chain(s.stream_tracks.iter())
+                .chain(s.likes.iter())
+                .chain(s.selected_playlist_tracks.iter())
+                .chain(s.playing_track.iter())
+                .find(|t| t.id == track_id)
+                .cloned()
+        };
+        if already {
+            self.cfg.local_likes.retain(|t| t.id != track_id);
+            let mut s = self.shared.lock().unwrap();
+            s.liked_ids.remove(&track_id);
+            s.likes.retain(|t| t.id != track_id);
+            s.status = "Удалено из локальных лайков".into();
+        } else if let Some(t) = maybe_track {
+            self.cfg.local_likes.insert(0, t.clone());
+            let mut s = self.shared.lock().unwrap();
+            s.liked_ids.insert(track_id);
+            if !s.likes.iter().any(|x| x.id == track_id) {
+                s.likes.insert(0, t);
+            }
+            s.status = "Добавлено в локальные лайки".into();
+        }
+        self.cfg.save();
+
         if self.cfg.oauth_token.is_none() {
             return;
         }
-        let currently_liked = self.shared.lock().unwrap().liked_ids.contains(&track_id);
         let c = self.client();
         let sh = self.shared.clone();
         self.rt.spawn(async move {
-            let res = if currently_liked {
+            let res = if already {
                 c.unlike_track(track_id).await
             } else {
                 c.like_track(track_id).await
             };
-            match res {
-                Ok(()) => {
-                    let mut s = sh.lock().unwrap();
-                    if currently_liked {
-                        s.liked_ids.remove(&track_id);
-                        s.likes.retain(|t| t.id != track_id);
-                        s.status = "Удалено из лайков".into();
-                    } else {
-                        s.liked_ids.insert(track_id);
-                        s.status = "Добавлено в лайки".into();
-                    }
-                }
-                Err(e) => sh.lock().unwrap().status = format!("Ошибка лайка: {e}"),
+            if let Err(e) = res {
+                sh.lock().unwrap().status = format!("Сохранено локально ({e})");
             }
         });
     }
@@ -827,20 +850,18 @@ impl eframe::App for ShadowCloudDesktop {
                                         self.now_playing_open = !self.now_playing_open;
                                     }
                                     if let Some(t) = &playing_track {
-                                        if self.cfg.oauth_token.is_some() {
-                                            let liked = liked_ids.contains(&t.id);
-                                            if icons::icon_button(
-                                                ui,
-                                                28.0,
-                                                Color32::TRANSPARENT,
-                                                SURFACE_HIGHEST,
-                                                |p, c, s, col| icons::draw_heart(p, c, s, col, liked),
-                                                if liked { HEART_RED } else { ON_SURFACE_VARIANT },
-                                            )
-                                            .clicked()
-                                            {
-                                                self.toggle_like(t.id);
-                                            }
+                                        let liked = liked_ids.contains(&t.id);
+                                        if icons::icon_button(
+                                            ui,
+                                            28.0,
+                                            Color32::TRANSPARENT,
+                                            SURFACE_HIGHEST,
+                                            |p, c, s, col| icons::draw_heart(p, c, s, col, liked),
+                                            if liked { HEART_RED } else { ON_SURFACE_VARIANT },
+                                        )
+                                        .clicked()
+                                        {
+                                            self.toggle_like(t.id);
                                         }
                                     }
                                 },
@@ -1197,25 +1218,23 @@ impl ShadowCloudDesktop {
             ON_SURFACE_VARIANT,
         );
 
-        // Heart button on the right
+        // Heart button on the right (always visible — works locally even without account!)
         let heart_rect = Rect::from_center_size(pos2(rect.right() - 28.0, rect.center().y), vec2(32.0, 32.0));
         let mut clicked_heart = false;
-        if self.cfg.oauth_token.is_some() {
-            let h_resp = ui.interact(heart_rect, ui.id().with(("heart", track.id)), egui::Sense::click());
-            if h_resp.hovered() {
-                ui.painter().circle_filled(heart_rect.center(), 16.0, SURFACE_HIGHEST);
-            }
-            icons::draw_heart(
-                ui.painter(),
-                heart_rect.center(),
-                17.0,
-                if liked { HEART_RED } else { ON_SURFACE_VARIANT },
-                liked,
-            );
-            if h_resp.clicked() {
-                clicked_heart = true;
-                self.toggle_like(track.id);
-            }
+        let h_resp = ui.interact(heart_rect, ui.id().with(("heart", track.id)), egui::Sense::click());
+        if h_resp.hovered() {
+            ui.painter().circle_filled(heart_rect.center(), 16.0, SURFACE_HIGHEST);
+        }
+        icons::draw_heart(
+            ui.painter(),
+            heart_rect.center(),
+            17.0,
+            if liked { HEART_RED } else { ON_SURFACE_VARIANT },
+            liked,
+        );
+        if h_resp.clicked() {
+            clicked_heart = true;
+            self.toggle_like(track.id);
         }
 
         if resp.clicked() && !clicked_heart {
@@ -1419,38 +1438,8 @@ impl ShadowCloudDesktop {
     fn render_library(&mut self, ui: &mut egui::Ui, client: &SoundCloudClient, ctx: &egui::Context) {
         ui.label(RichText::new("Медиатека").font(bold_font(28.0)).color(ON_SURFACE));
         ui.add_space(12.0);
-        if self.cfg.oauth_token.is_none() {
-            egui::Frame::none()
-                .fill(SURFACE_LOW)
-                .rounding(Rounding::same(20.0))
-                .inner_margin(Margin::same(24.0))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("Войдите в аккаунт SoundCloud")
-                            .font(bold_font(16.0))
-                            .color(ON_SURFACE),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Вставьте OAuth-токен во вкладке «Настройки», чтобы видеть ваши лайки и плейлисты.")
-                            .color(ON_SURFACE_VARIANT),
-                    );
-                    ui.add_space(10.0);
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Открыть настройки").color(ON_PRIMARY).font(bold_font(13.5)))
-                                .fill(PRIMARY)
-                                .rounding(Rounding::same(18.0)),
-                        )
-                        .clicked()
-                    {
-                        self.tab = Tab::Settings;
-                    }
-                });
-            return;
-        }
 
-        // Segmented pills
+        // Segmented pills (Лайки work locally even without an account!)
         ui.horizontal(|ui| {
             for (lt, label) in [(LibTab::Likes, "Лайки"), (LibTab::Playlists, "Плейлисты")] {
                 let active = self.lib_tab == lt;
@@ -1464,10 +1453,12 @@ impl ShadowCloudDesktop {
                 .min_size(vec2(120.0, 36.0));
                 if ui.add(btn).clicked() && !active {
                     self.lib_tab = lt;
-                    if lt == LibTab::Likes {
-                        self.load_likes();
-                    } else {
-                        self.load_playlists();
+                    if self.cfg.oauth_token.is_some() {
+                        if lt == LibTab::Likes {
+                            self.load_likes();
+                        } else {
+                            self.load_playlists();
+                        }
                     }
                 }
             }
@@ -1680,20 +1671,18 @@ impl ShadowCloudDesktop {
                     .color(PRIMARY),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.cfg.oauth_token.is_some() {
-                    let liked = liked_ids.contains(&track.id);
-                    if icons::icon_button(
-                        ui,
-                        38.0,
-                        SURFACE_HIGH,
-                        PRIMARY_CONTAINER,
-                        |p, c, s, col| icons::draw_heart(p, c, s, col, liked),
-                        if liked { HEART_RED } else { ON_SURFACE_VARIANT },
-                    )
-                    .clicked()
-                    {
-                        self.toggle_like(track.id);
-                    }
+                let liked = liked_ids.contains(&track.id);
+                if icons::icon_button(
+                    ui,
+                    38.0,
+                    SURFACE_HIGH,
+                    PRIMARY_CONTAINER,
+                    |p, c, s, col| icons::draw_heart(p, c, s, col, liked),
+                    if liked { HEART_RED } else { ON_SURFACE_VARIANT },
+                )
+                .clicked()
+                {
+                    self.toggle_like(track.id);
                 }
             });
         });
@@ -1769,6 +1758,56 @@ impl ShadowCloudDesktop {
 
     fn render_settings(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Настройки").font(bold_font(28.0)).color(ON_SURFACE));
+        ui.add_space(14.0);
+
+        // UI Style Switcher Card (Android Material 3 / iOS Liquid Glass)
+        egui::Frame::none()
+            .fill(if self.cfg.ui_style == "ios_glass" {
+                Color32::from_rgba_unmultiplied(44, 38, 62, 210)
+            } else {
+                SURFACE_LOW
+            })
+            .rounding(Rounding::same(22.0))
+            .stroke(if self.cfg.ui_style == "ios_glass" {
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 55))
+            } else {
+                Stroke::NONE
+            })
+            .inner_margin(Margin::same(20.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("Стиль интерфейса")
+                        .font(bold_font(17.0))
+                        .color(PRIMARY),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    for (key, label) in [
+                        ("material", "Android Material 3"),
+                        ("ios_glass", "iOS Liquid Glass"),
+                    ] {
+                        let active = self.cfg.ui_style == key;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(label)
+                                        .font(if active { bold_font(13.5) } else { egui::FontId::proportional(13.5) })
+                                        .color(if active { ON_PRIMARY } else { ON_PRIMARY_CONTAINER }),
+                                )
+                                .fill(if active { PRIMARY } else { SURFACE_HIGH })
+                                .rounding(Rounding::same(18.0))
+                                .min_size(vec2(160.0, 36.0)),
+                            )
+                            .clicked()
+                            && !active
+                        {
+                            self.cfg.ui_style = key.into();
+                            self.cfg.save();
+                        }
+                    }
+                });
+            });
         ui.add_space(14.0);
 
         // Updates Card

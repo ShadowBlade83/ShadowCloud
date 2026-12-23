@@ -12,6 +12,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -61,6 +62,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import com.shadowcloud.app.data.AppSettings
 import com.shadowcloud.app.data.ResolveResult
 import com.shadowcloud.app.data.Track
+import com.shadowcloud.app.data.UiStyle
+import kotlinx.serialization.encodeToString
 import com.shadowcloud.app.ui.components.MiniPlayerBar
 import com.shadowcloud.app.ui.screens.ArtistDetailScreen
 import com.shadowcloud.app.ui.screens.HomeScreen
@@ -201,6 +204,14 @@ private fun ShadowCloudRoot(
         }
     }
 
+    val localLikedTracks = remember(settings.localLikedTracksJson) {
+        try {
+            json.decodeFromString<List<Track>>(settings.localLikedTracksJson)
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
     fun showMessage(msg: String) {
         scope.launch { snackbarHostState.showSnackbar(msg) }
     }
@@ -208,11 +219,19 @@ private fun ShadowCloudRoot(
     fun handleToggleLike(track: Track) {
         scope.launch {
             val isNowLiked = app.settingsStore.toggleLocalLike(track.id)
+            val updated = if (isNowLiked) {
+                (listOf(track) + localLikedTracks.filter { it.id != track.id }).distinctBy { it.id }
+            } else {
+                localLikedTracks.filter { it.id != track.id }
+            }
+            app.settingsStore.setLocalLikedTracksJson(json.encodeToString(updated))
             if (settings.oauthToken != null) {
                 val ok = if (isNowLiked) app.soundCloudClient.likeTrack(track.id) else app.soundCloudClient.unlikeTrack(track.id)
                 if (!ok) {
                     showMessage(if (isNowLiked) "Сохранено локально (SoundCloud вернул капчу)" else "Убрано локально")
                 }
+            } else {
+                showMessage(if (isNowLiked) "Добавлено в локальные лайки" else "Удалено из локальных лайков")
             }
         }
     }
@@ -339,31 +358,93 @@ private fun ShadowCloudRoot(
                     onTogglePlay = { app.playerController.togglePlayPause() },
                     onNext = { app.playerController.skipNext() }
                 )
-                NavigationBar {
-                    NavigationBarItem(
-                        selected = selectedTab == 0 && detailRoute == null,
-                        onClick = { detailRoute = null; selectedTab = 0 },
-                        icon = { Icon(Icons.Rounded.Home, null) },
-                        label = { Text("Главная") }
+                if (settings.uiStyle == UiStyle.IOS_LIQUID_GLASS) {
+                    val navItems = listOf(
+                        Triple(0, Icons.Rounded.Home, "Главная"),
+                        Triple(1, Icons.Rounded.Search, "Поиск"),
+                        Triple(2, Icons.Rounded.LibraryMusic, "Медиатека"),
+                        Triple(3, Icons.Rounded.Settings, "Настройки")
                     )
-                    NavigationBarItem(
-                        selected = selectedTab == 1 && detailRoute == null,
-                        onClick = { detailRoute = null; selectedTab = 1 },
-                        icon = { Icon(Icons.Rounded.Search, null) },
-                        label = { Text("Поиск") }
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 2 && detailRoute == null,
-                        onClick = { detailRoute = null; selectedTab = 2 },
-                        icon = { Icon(Icons.Rounded.LibraryMusic, null) },
-                        label = { Text("Медиатека") }
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 3 && detailRoute == null,
-                        onClick = { detailRoute = null; selectedTab = 3 },
-                        icon = { Icon(Icons.Rounded.Settings, null) },
-                        label = { Text("Настройки") }
-                    )
+                    androidx.compose.material3.Surface(
+                        shape = androidx.compose.foundation.shape.RoundedCornerShape(32.dp),
+                        color = androidx.compose.ui.graphics.Color(0xD91E1A2B),
+                        border = androidx.compose.foundation.BorderStroke(
+                            1.dp,
+                            androidx.compose.ui.graphics.Color(0x38FFFFFF)
+                        ),
+                        shadowElevation = 12.dp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp)
+                    ) {
+                        androidx.compose.foundation.layout.Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 6.dp, vertical = 6.dp),
+                            horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceEvenly
+                        ) {
+                            navItems.forEach { (idx, icon, label) ->
+                                val selected = selectedTab == idx && detailRoute == null
+                                androidx.compose.material3.Surface(
+                                    shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp),
+                                    color = if (selected) androidx.compose.ui.graphics.Color(0x30FFFFFF)
+                                            else androidx.compose.ui.graphics.Color.Transparent,
+                                    border = if (selected) androidx.compose.foundation.BorderStroke(
+                                        0.7.dp,
+                                        androidx.compose.ui.graphics.Color(0x40FFFFFF)
+                                    ) else null,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clickable { detailRoute = null; selectedTab = idx }
+                                ) {
+                                    androidx.compose.foundation.layout.Column(
+                                        horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally,
+                                        modifier = Modifier.padding(vertical = 8.dp)
+                                    ) {
+                                        Icon(
+                                            icon,
+                                            contentDescription = label,
+                                            tint = if (selected) androidx.compose.ui.graphics.Color(0xFFCFBCFF)
+                                                   else androidx.compose.ui.graphics.Color(0xB3FFFFFF)
+                                        )
+                                        Text(
+                                            label,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (selected) androidx.compose.ui.graphics.Color(0xFFCFBCFF)
+                                                    else androidx.compose.ui.graphics.Color(0xB3FFFFFF)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    NavigationBar {
+                        NavigationBarItem(
+                            selected = selectedTab == 0 && detailRoute == null,
+                            onClick = { detailRoute = null; selectedTab = 0 },
+                            icon = { Icon(Icons.Rounded.Home, null) },
+                            label = { Text("Главная") }
+                        )
+                        NavigationBarItem(
+                            selected = selectedTab == 1 && detailRoute == null,
+                            onClick = { detailRoute = null; selectedTab = 1 },
+                            icon = { Icon(Icons.Rounded.Search, null) },
+                            label = { Text("Поиск") }
+                        )
+                        NavigationBarItem(
+                            selected = selectedTab == 2 && detailRoute == null,
+                            onClick = { detailRoute = null; selectedTab = 2 },
+                            icon = { Icon(Icons.Rounded.LibraryMusic, null) },
+                            label = { Text("Медиатека") }
+                        )
+                        NavigationBarItem(
+                            selected = selectedTab == 3 && detailRoute == null,
+                            onClick = { detailRoute = null; selectedTab = 3 },
+                            icon = { Icon(Icons.Rounded.Settings, null) },
+                            label = { Text("Настройки") }
+                        )
+                    }
                 }
             }
         }
@@ -427,6 +508,7 @@ private fun ShadowCloudRoot(
                         dpiStrategyLabel = settings.dpiStrategy.label,
                         currentTrackId = playerState.currentTrack?.id,
                         likedIds = settings.localLikedIds,
+                        localLikedTracks = localLikedTracks,
                         recentTracks = recentTracks,
                         onPlayTrack = { t, q -> app.playerController.playTrack(t, q) },
                         onToggleLike = ::handleToggleLike,
@@ -464,6 +546,7 @@ private fun ShadowCloudRoot(
                         avatarUrl = settings.cachedAvatarUrl,
                         currentTrackId = playerState.currentTrack?.id,
                         likedIds = settings.localLikedIds,
+                        localLikedTracks = localLikedTracks,
                         recentTracks = recentTracks,
                         onPlayTrack = { t, q -> app.playerController.playTrack(t, q) },
                         onToggleLike = ::handleToggleLike,
@@ -503,6 +586,7 @@ private fun ShadowCloudRoot(
                             scope.launch { app.settingsStore.setBypassDomains(domains) }
                         },
                         onSelectTheme = { mode -> scope.launch { app.settingsStore.setThemeMode(mode) } },
+                        onSelectUiStyle = { style -> scope.launch { app.settingsStore.setUiStyle(style) } },
                         onToggleDynamicColor = { enabled -> scope.launch { app.settingsStore.setDynamicColor(enabled) } },
                         onToggleHighQuality = { enabled -> scope.launch { app.settingsStore.setPreferHighQuality(enabled) } },
                         onToggleAutoplay = { enabled -> scope.launch { app.settingsStore.setAutoplayRelated(enabled) } },

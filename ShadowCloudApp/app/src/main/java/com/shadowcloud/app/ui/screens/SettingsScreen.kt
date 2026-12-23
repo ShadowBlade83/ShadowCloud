@@ -68,6 +68,7 @@ import com.shadowcloud.app.data.DEFAULT_BYPASS_DOMAINS
 import com.shadowcloud.app.data.DiagnosticResult
 import com.shadowcloud.app.data.DpiStrategy
 import com.shadowcloud.app.data.ThemeMode
+import com.shadowcloud.app.data.UiStyle
 import com.shadowcloud.app.BuildConfig
 import com.shadowcloud.app.network.AppUpdate
 import com.shadowcloud.app.network.DpiBypassProxy
@@ -88,6 +89,7 @@ fun SettingsScreen(
     onSaveUpstreamProxy: (String) -> Unit = {},
     onSaveDomains: (Set<String>) -> Unit,
     onSelectTheme: (ThemeMode) -> Unit,
+    onSelectUiStyle: (UiStyle) -> Unit = {},
     onToggleDynamicColor: (Boolean) -> Unit,
     onToggleHighQuality: (Boolean) -> Unit,
     onToggleAutoplay: (Boolean) -> Unit,
@@ -422,7 +424,21 @@ fun SettingsScreen(
 
         // Appearance Card
         item {
-            SettingsCard(title = "Внешний вид (Material Design 3)", icon = Icons.Rounded.Palette) {
+            SettingsCard(title = "Внешний вид", icon = Icons.Rounded.Palette) {
+                Text("Стиль интерфейса", style = MaterialTheme.typography.titleSmall)
+                Spacer(Modifier.height(6.dp))
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    UiStyle.entries.forEachIndexed { idx, style ->
+                        SegmentedButton(
+                            selected = settings.uiStyle == style,
+                            onClick = { onSelectUiStyle(style) },
+                            shape = SegmentedButtonDefaults.itemShape(idx, UiStyle.entries.size)
+                        ) {
+                            Text(if (style == UiStyle.MATERIAL) "Material 3" else "Liquid Glass")
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                     ThemeMode.entries.forEachIndexed { idx, mode ->
                         SegmentedButton(

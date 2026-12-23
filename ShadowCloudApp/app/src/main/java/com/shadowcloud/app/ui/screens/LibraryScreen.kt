@@ -66,6 +66,7 @@ fun LibraryScreen(
     avatarUrl: String?,
     currentTrackId: Long?,
     likedIds: Set<Long>,
+    localLikedTracks: List<Track> = emptyList(),
     recentTracks: List<Track>,
     onPlayTrack: (Track, List<Track>) -> Unit,
     onToggleLike: (Track) -> Unit,
@@ -180,6 +181,61 @@ fun LibraryScreen(
                                     isCurrent = track.id == currentTrackId,
                                     isLiked = track.id in likedIds,
                                     onClick = { onPlayTrack(track, recentTracks) },
+                                    onToggleLike = { onToggleLike(track) },
+                                    onAddToQueue = { onAddToQueue(track) },
+                                    onAddToPlaylist = { onAddToPlaylist(track) },
+                                    onStartRadio = { onStartRadio(track) },
+                                    onOpenArtist = { onOpenArtist(track.artistId) },
+                                    onShare = { onShare(track) }
+                                )
+                            }
+                        }
+                    }
+                }
+                tabIndex == 0 && !isLoggedIn -> {
+                    if (localLikedTracks.isEmpty()) {
+                        Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                            Text(
+                                "Ставьте лайки ♥ на треки — они сохраняются локально даже без аккаунта",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else {
+                        LazyColumn(contentPadding = PaddingValues(top = 8.dp, bottom = 120.dp, start = 8.dp, end = 8.dp)) {
+                            item {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Button(
+                                        onClick = { onPlayTrack(localLikedTracks.first(), localLikedTracks) },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Слушать")
+                                    }
+                                    FilledTonalButton(
+                                        onClick = {
+                                            val shuffled = localLikedTracks.shuffled()
+                                            onPlayTrack(shuffled.first(), shuffled)
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(Icons.Rounded.Shuffle, null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Перемешать")
+                                    }
+                                }
+                            }
+                            items(localLikedTracks) { track ->
+                                TrackListItem(
+                                    track = track,
+                                    isCurrent = track.id == currentTrackId,
+                                    isLiked = track.id in likedIds,
+                                    onClick = { onPlayTrack(track, localLikedTracks) },
                                     onToggleLike = { onToggleLike(track) },
                                     onAddToQueue = { onAddToQueue(track) },
                                     onAddToPlaylist = { onAddToPlaylist(track) },

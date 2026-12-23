@@ -44,6 +44,16 @@ enum class ThemeMode(val key: String, val label: String) {
     }
 }
 
+enum class UiStyle(val key: String, val label: String) {
+    MATERIAL("material", "Android Material 3"),
+    IOS_LIQUID_GLASS("ios_glass", "iOS Liquid Glass");
+
+    companion object {
+        fun fromKey(key: String?): UiStyle =
+            entries.firstOrNull { it.key.equals(key, ignoreCase = true) } ?: MATERIAL
+    }
+}
+
 data class AppSettings(
     val dpiBypassEnabled: Boolean = true,
     val dpiStrategy: DpiStrategy = DpiStrategy.AUTO,
@@ -58,11 +68,13 @@ data class AppSettings(
     val cachedUsername: String? = null,
     val cachedAvatarUrl: String? = null,
     val themeMode: ThemeMode = ThemeMode.DARK,
+    val uiStyle: UiStyle = UiStyle.MATERIAL,
     val dynamicColor: Boolean = false,
     val autoplayRelated: Boolean = true,
     val preferHighQuality: Boolean = true,
     val searchHistory: List<String> = emptyList(),
     val localLikedIds: Set<Long> = emptySet(),
+    val localLikedTracksJson: String = "[]",
     val recentTracksJson: String = "[]"
 )
 
@@ -111,11 +123,13 @@ class SettingsStore(private val context: Context) {
         val CACHED_USERNAME = stringPreferencesKey("cached_username")
         val CACHED_AVATAR_URL = stringPreferencesKey("cached_avatar_url")
         val THEME_MODE = stringPreferencesKey("theme_mode")
+        val UI_STYLE = stringPreferencesKey("ui_style")
         val DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
         val AUTOPLAY_RELATED = booleanPreferencesKey("autoplay_related")
         val PREFER_HIGH_QUALITY = booleanPreferencesKey("prefer_high_quality")
         val SEARCH_HISTORY = stringPreferencesKey("search_history")
         val LOCAL_LIKED_IDS = stringSetPreferencesKey("local_liked_ids")
+        val LOCAL_LIKED_TRACKS_JSON = stringPreferencesKey("local_liked_tracks_json")
         val RECENT_TRACKS_JSON = stringPreferencesKey("recent_tracks_json")
     }
 
@@ -137,11 +151,13 @@ class SettingsStore(private val context: Context) {
             cachedUsername = prefs[Keys.CACHED_USERNAME]?.takeIf { it.isNotBlank() },
             cachedAvatarUrl = prefs[Keys.CACHED_AVATAR_URL]?.takeIf { it.isNotBlank() },
             themeMode = ThemeMode.fromKey(prefs[Keys.THEME_MODE]),
+            uiStyle = UiStyle.fromKey(prefs[Keys.UI_STYLE]),
             dynamicColor = prefs[Keys.DYNAMIC_COLOR] ?: false,
             autoplayRelated = prefs[Keys.AUTOPLAY_RELATED] ?: true,
             preferHighQuality = prefs[Keys.PREFER_HIGH_QUALITY] ?: true,
             searchHistory = history,
             localLikedIds = localLikes,
+            localLikedTracksJson = prefs[Keys.LOCAL_LIKED_TRACKS_JSON] ?: "[]",
             recentTracksJson = prefs[Keys.RECENT_TRACKS_JSON] ?: "[]"
         )
     }
@@ -237,6 +253,14 @@ class SettingsStore(private val context: Context) {
 
     suspend fun setThemeMode(mode: ThemeMode) {
         context.dataStore.edit { it[Keys.THEME_MODE] = mode.key }
+    }
+
+    suspend fun setUiStyle(style: UiStyle) {
+        context.dataStore.edit { it[Keys.UI_STYLE] = style.key }
+    }
+
+    suspend fun setLocalLikedTracksJson(json: String) {
+        context.dataStore.edit { it[Keys.LOCAL_LIKED_TRACKS_JSON] = json }
     }
 
     suspend fun setDynamicColor(enabled: Boolean) {
