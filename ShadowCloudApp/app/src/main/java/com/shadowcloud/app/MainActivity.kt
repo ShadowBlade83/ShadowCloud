@@ -73,6 +73,9 @@ import com.shadowcloud.app.ui.screens.PlaylistDetailScreen
 import com.shadowcloud.app.ui.screens.SearchScreen
 import com.shadowcloud.app.ui.screens.SettingsScreen
 import com.shadowcloud.app.ui.screens.WebLoginDialog
+import com.shadowcloud.app.ui.theme.IosAmbientBackdrop
+import com.shadowcloud.app.ui.theme.IosLiquidGlassMiniPlayer
+import com.shadowcloud.app.ui.theme.IosLiquidGlassTabBar
 import com.shadowcloud.app.ui.theme.ShadowCloudTheme
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
@@ -352,73 +355,24 @@ private fun ShadowCloudRoot(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
             Column {
-                MiniPlayerBar(
-                    state = playerState,
-                    onExpand = { showNowPlaying = true },
-                    onTogglePlay = { app.playerController.togglePlayPause() },
-                    onNext = { app.playerController.skipNext() }
-                )
                 if (settings.uiStyle == UiStyle.IOS_LIQUID_GLASS) {
-                    val navItems = listOf(
-                        Triple(0, Icons.Rounded.Home, "Главная"),
-                        Triple(1, Icons.Rounded.Search, "Поиск"),
-                        Triple(2, Icons.Rounded.LibraryMusic, "Медиатека"),
-                        Triple(3, Icons.Rounded.Settings, "Настройки")
+                    IosLiquidGlassMiniPlayer(
+                        state = playerState,
+                        onExpand = { showNowPlaying = true },
+                        onTogglePlay = { app.playerController.togglePlayPause() },
+                        onNext = { app.playerController.skipNext() }
                     )
-                    androidx.compose.material3.Surface(
-                        shape = androidx.compose.foundation.shape.RoundedCornerShape(32.dp),
-                        color = androidx.compose.ui.graphics.Color(0xD91E1A2B),
-                        border = androidx.compose.foundation.BorderStroke(
-                            1.dp,
-                            androidx.compose.ui.graphics.Color(0x38FFFFFF)
-                        ),
-                        shadowElevation = 12.dp,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp)
-                    ) {
-                        androidx.compose.foundation.layout.Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 6.dp, vertical = 6.dp),
-                            horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceEvenly
-                        ) {
-                            navItems.forEach { (idx, icon, label) ->
-                                val selected = selectedTab == idx && detailRoute == null
-                                androidx.compose.material3.Surface(
-                                    shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp),
-                                    color = if (selected) androidx.compose.ui.graphics.Color(0x30FFFFFF)
-                                            else androidx.compose.ui.graphics.Color.Transparent,
-                                    border = if (selected) androidx.compose.foundation.BorderStroke(
-                                        0.7.dp,
-                                        androidx.compose.ui.graphics.Color(0x40FFFFFF)
-                                    ) else null,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clickable { detailRoute = null; selectedTab = idx }
-                                ) {
-                                    androidx.compose.foundation.layout.Column(
-                                        horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally,
-                                        modifier = Modifier.padding(vertical = 8.dp)
-                                    ) {
-                                        Icon(
-                                            icon,
-                                            contentDescription = label,
-                                            tint = if (selected) androidx.compose.ui.graphics.Color(0xFFCFBCFF)
-                                                   else androidx.compose.ui.graphics.Color(0xB3FFFFFF)
-                                        )
-                                        Text(
-                                            label,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = if (selected) androidx.compose.ui.graphics.Color(0xFFCFBCFF)
-                                                    else androidx.compose.ui.graphics.Color(0xB3FFFFFF)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    IosLiquidGlassTabBar(
+                        selectedTab = selectedTab,
+                        onSelectTab = { idx -> detailRoute = null; selectedTab = idx }
+                    )
                 } else {
+                    MiniPlayerBar(
+                        state = playerState,
+                        onExpand = { showNowPlaying = true },
+                        onTogglePlay = { app.playerController.togglePlayPause() },
+                        onNext = { app.playerController.skipNext() }
+                    )
                     NavigationBar {
                         NavigationBarItem(
                             selected = selectedTab == 0 && detailRoute == null,
@@ -452,8 +406,15 @@ private fun ShadowCloudRoot(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding)
         ) {
+            if (settings.uiStyle == UiStyle.IOS_LIQUID_GLASS) {
+                IosAmbientBackdrop()
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+            ) {
             when (val route = detailRoute) {
                 is DetailRoute.PlaylistDetail -> PlaylistDetailScreen(
                     playlistId = route.id,
@@ -601,6 +562,7 @@ private fun ShadowCloudRoot(
                     )
                 }
             }
+        }
         }
     }
 

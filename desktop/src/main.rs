@@ -623,12 +623,23 @@ impl eframe::App for ShadowCloudDesktop {
 
         let client = self.client();
 
-        // Sidebar Navigation (Material 3 Navigation Drawer)
+        let is_glass = self.cfg.ui_style == "ios_glass";
+
+        // Sidebar Navigation (Material 3 Drawer / iOS Liquid Glass sidebar)
         egui::SidePanel::left("sidebar")
             .exact_width(232.0)
             .frame(
                 egui::Frame::none()
-                    .fill(SURFACE_LOW)
+                    .fill(if is_glass {
+                        Color32::from_rgba_unmultiplied(26, 22, 38, 228)
+                    } else {
+                        SURFACE_LOW
+                    })
+                    .stroke(if is_glass {
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 38))
+                    } else {
+                        Stroke::NONE
+                    })
                     .inner_margin(Margin::symmetric(14.0, 18.0)),
             )
             .show(ctx, |ui| {
@@ -760,8 +771,17 @@ impl eframe::App for ShadowCloudDesktop {
                 };
 
                 egui::Frame::none()
-                    .fill(SURFACE_HIGH)
-                    .rounding(Rounding::same(22.0))
+                    .fill(if is_glass {
+                        Color32::from_rgba_unmultiplied(36, 30, 54, 215)
+                    } else {
+                        SURFACE_HIGH
+                    })
+                    .stroke(if is_glass {
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 62))
+                    } else {
+                        Stroke::NONE
+                    })
+                    .rounding(Rounding::same(if is_glass { 26.0 } else { 22.0 }))
                     .inner_margin(Margin::symmetric(16.0, 10.0))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
