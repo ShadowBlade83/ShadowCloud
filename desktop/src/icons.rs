@@ -219,6 +219,20 @@ pub fn draw_back(p: &Painter, c: Pos2, s: f32, color: Color32) {
     p.line_segment([pos2(c.x - r * 0.65, c.y), pos2(c.x, c.y + r * 0.65)], st);
 }
 
+pub fn draw_chevron_up(p: &Painter, c: Pos2, s: f32, color: Color32) {
+    let r = s * 0.34;
+    let st = Stroke::new(2.1_f32, color);
+    p.line_segment([pos2(c.x - r, c.y + r * 0.42), pos2(c.x, c.y - r * 0.48)], st);
+    p.line_segment([pos2(c.x, c.y - r * 0.48), pos2(c.x + r, c.y + r * 0.42)], st);
+}
+
+pub fn draw_chevron_down(p: &Painter, c: Pos2, s: f32, color: Color32) {
+    let r = s * 0.34;
+    let st = Stroke::new(2.1_f32, color);
+    p.line_segment([pos2(c.x - r, c.y - r * 0.42), pos2(c.x, c.y + r * 0.48)], st);
+    p.line_segment([pos2(c.x, c.y + r * 0.48), pos2(c.x + r, c.y - r * 0.42)], st);
+}
+
 pub fn icon_button(
     ui: &mut egui::Ui,
     size: f32,

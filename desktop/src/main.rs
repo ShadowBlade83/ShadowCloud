@@ -253,15 +253,12 @@ impl ShadowCloudDesktop {
         let c = self.client();
         let sh = self.shared.clone();
         self.rt.spawn(async move {
-            match c.stream_url(&track).await {
-                Ok(url) => match c.download_bytes(&url).await {
-                    Ok(bytes) => {
-                        let mut s = sh.lock().unwrap();
-                        s.pending_audio = Some((track, bytes));
-                    }
-                    Err(e) => sh.lock().unwrap().status = format!("Ошибка аудио: {e}"),
-                },
-                Err(e) => sh.lock().unwrap().status = format!("Ошибка потока: {e}"),
+            match c.download_track_audio(&track).await {
+                Ok(bytes) => {
+                    let mut s = sh.lock().unwrap();
+                    s.pending_audio = Some((track, bytes));
+                }
+                Err(e) => sh.lock().unwrap().status = format!("Ошибка аудио: {e}"),
             }
         });
     }
@@ -657,11 +654,25 @@ impl eframe::App for ShadowCloudDesktop {
                                                     )
                                                     .truncate(),
                                                 );
+                                                let sub_text = if status.starts_with("Ошибка")
+                                                    || status.starts_with("Загрузка")
+                                                {
+                                                    &status
+                                                } else {
+                                                    &t.artist
+                                                };
+                                                let sub_col = if status.starts_with("Ошибка") {
+                                                    ERROR_RED
+                                                } else if status.starts_with("Загрузка") {
+                                                    PRIMARY
+                                                } else {
+                                                    ON_SURFACE_VARIANT
+                                                };
                                                 ui.add(
                                                     egui::Label::new(
-                                                        RichText::new(&t.artist)
+                                                        RichText::new(sub_text)
                                                             .size(12.0)
-                                                            .color(ON_SURFACE_VARIANT),
+                                                            .color(sub_col),
                                                     )
                                                     .truncate(),
                                                 );
@@ -828,18 +839,25 @@ impl eframe::App for ShadowCloudDesktop {
                                 Layout::right_to_left(Align::Center),
                                 |ui| {
                                     if playing_track.is_some() {
-                                        let expand_label = if self.now_playing_open { "v" } else { "^" };
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(expand_label).font(bold_font(13.0)).color(PRIMARY),
-                                                )
-                                                .fill(SURFACE_HIGHEST)
-                                                .rounding(Rounding::same(14.0))
-                                                .min_size(vec2(26.0, 26.0)),
-                                            )
-                                            .on_hover_text("Развернуть плеер")
-                                            .clicked()
+                                        let open = self.now_playing_open;
+                                        if icons::icon_button(
+                                            ui,
+                                            28.0,
+                                            SURFACE_HIGHEST,
+                                            PRIMARY_CONTAINER,
+                                            if open {
+                                                icons::draw_chevron_down
+                                            } else {
+                                                icons::draw_chevron_up
+                                            },
+                                            PRIMARY,
+                                        )
+                                        .on_hover_text(if open {
+                                            "Свернуть плеер"
+                                        } else {
+                                            "Развернуть плеер"
+                                        })
+                                        .clicked()
                                         {
                                             self.now_playing_open = !self.now_playing_open;
                                         }
@@ -1484,7 +1502,7 @@ impl ShadowCloudDesktop {
                 38.0,
                 SURFACE_HIGH,
                 PRIMARY_CONTAINER,
-                icons::draw_back,
+                icons::draw_chevron_down,
                 ON_SURFACE,
             )
             .clicked()

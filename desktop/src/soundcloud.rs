@@ -281,20 +281,116 @@ impl SoundCloudClient {
     }
 
     /// Resolves the best progressive MP3 stream URL (or first playable HLS URL).
-    pub async fn stream_url(&self, track: &Track) -> Result<String, String> {
-        let mut best: Vec<&Transcoding> = track
+    pub async fn stream_url(&self, track: &Track) -> Result<(String, bool), String> {
+        let pick = track
             .transcodings
             .iter()
-            .filter(|t| t.protocol == "progressive" && t.mime.starts_with("audio/mpeg"))
-            .collect();
-        if best.is_empty() {
-            best = track.transcodings.iter().filter(|t| t.protocol == "hls").collect();
-        }
-        let chosen = best.first().ok_or("Нет доступного потока")?;
+            .find(|t| t.protocol == "progressive" && t.mime.starts_with("audio/mpeg"))
+            .or_else(|| {
+                track
+                    .transcodings
+                    .iter()
+                    .find(|t| t.protocol == "hls" && t.mime.starts_with("audio/mpeg"))
+            })
+            .or_else(|| {
+                track
+                    .transcodings
+                    .iter()
+                    .find(|t| t.protocol == "hls" && t.mime.starts_with("audio/mp4"))
+            })
+            .or_else(|| {
+                track
+                    .transcodings
+                    .iter()
+                    .find(|t| t.protocol == "progressive")
+            })
+            .or_else(|| track.transcodings.first())
+            .ok_or("Нет доступного потока")?;
+        let is_hls = pick.protocol == "hls";
         let v = self
-            .get_json(&chosen.url, &[("track_authorization", &track.authorization)], false)
+            .get_json(&pick.url, &[("track_authorization", &track.authorization)], false)
             .await?;
-        v["url"].as_str().map(str::to_owned).ok_or_else(|| "Пустой URL потока".into())
+        let url = v["url"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "Пустой URL потока".to_owned())?;
+        Ok((url, is_hls))
+    }
+
+    /// Downloads complete playable audio bytes for a track, transparently
+    /// fetching & concatenating HLS (`.m3u8`) segments when progressive MP3 is unavailable.
+    pub async fn download_track_audio(&self, track: &Track) -> Result<Vec<u8>, String> {
+        let (url, is_hls) = self.stream_url(track).await?;
+        if !is_hls && !url.contains(".m3u8") {
+            return self.download_bytes(&url).await;
+        }
+        let http = self.build_http(60)?;
+        let m3u8 = http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .error_for_status()
+            .map_err(|e| e.to_string())?
+            .text()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let base_dir = url
+            .rfind('/')
+            .map(|i| &url[..=i])
+            .unwrap_or(&url);
+
+        let resolve_seg = |seg: &str| -> String {
+            if seg.starts_with("http://") || seg.starts_with("https://") {
+                seg.to_owned()
+            } else {
+                format!("{base_dir}{seg}")
+            }
+        };
+
+        let mut seg_urls: Vec<String> = Vec::new();
+        for line in m3u8.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("#EXT-X-MAP:") {
+                if let Some(u_start) = rest.find("URI=\"") {
+                    let after = &rest[u_start + 5..];
+                    if let Some(u_end) = after.find('"') {
+                        seg_urls.push(resolve_seg(&after[..u_end]));
+                    }
+                }
+                continue;
+            }
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            seg_urls.push(resolve_seg(trimmed));
+        }
+
+        if seg_urls.is_empty() {
+            return Err("HLS плейлист пуст".into());
+        }
+
+        let mut out: Vec<u8> = Vec::with_capacity(1024 * 1024);
+        for seg_url in seg_urls {
+            let resp = http
+                .get(&seg_url)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("HLS сегмент HTTP {}", resp.status().as_u16()));
+            }
+            let chunk = resp.bytes().await.map_err(|e| e.to_string())?;
+            out.extend_from_slice(&chunk);
+        }
+        if out.is_empty() {
+            return Err("Пустые аудиоданные".into());
+        }
+        Ok(out)
     }
 
     pub async fn download_bytes(&self, url: &str) -> Result<Vec<u8>, String> {
