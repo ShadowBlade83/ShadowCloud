@@ -242,6 +242,26 @@ fun SettingsScreen(
                             Text("По токену")
                         }
                     }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = {
+                            val intent = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                                Intent(
+                                    AndroidSettings.ACTION_APP_OPEN_BY_DEFAULT_SETTINGS,
+                                    Uri.parse("package:${ctx.packageName}")
+                                )
+                            } else {
+                                Intent(
+                                    AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.parse("package:${ctx.packageName}")
+                                )
+                            }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            runCatching { ctx.startActivity(intent) }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Ссылки sc:// (открывать по умолчанию)")
+                    }
                 } else {
                     OutlinedButton(onClick = onLogout, modifier = Modifier.fillMaxWidth()) {
                         Icon(Icons.Rounded.Logout, null, modifier = Modifier.size(18.dp))
