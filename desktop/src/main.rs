@@ -22,7 +22,7 @@ use std::time::Duration;
 use theme::{
     apply_m3_theme, bold_font, m3_switch, BG, ERROR_RED, HEART_RED, ON_PRIMARY,
     ON_PRIMARY_CONTAINER, ON_SURFACE, ON_SURFACE_VARIANT, OUTLINE_VARIANT, PRIMARY,
-    PRIMARY_CONTAINER, SECONDARY_CONTAINER, SUCCESS, SURFACE, SURFACE_HIGH, SURFACE_HIGHEST,
+    PRIMARY_CONTAINER, SECONDARY_CONTAINER, SUCCESS, SURFACE_HIGH, SURFACE_HIGHEST,
     SURFACE_LOW, SURFACE_LOWEST,
 };
 
@@ -533,13 +533,13 @@ impl eframe::App for ShadowCloudDesktop {
                 });
             });
 
-        // Bottom Expressive Player Bar
+        // Bottom Expressive Player Bar (3-column fixed layout, pixel-perfect alignment)
         egui::TopBottomPanel::bottom("player_bar")
-            .exact_height(86.0)
+            .exact_height(96.0)
             .frame(
                 egui::Frame::none()
                     .fill(SURFACE_LOWEST)
-                    .inner_margin(Margin::symmetric(16.0, 10.0)),
+                    .inner_margin(Margin::symmetric(14.0, 10.0)),
             )
             .show(ctx, |ui| {
                 let (playing_track, status, liked_ids, shuffle) = {
@@ -555,53 +555,66 @@ impl eframe::App for ShadowCloudDesktop {
                 egui::Frame::none()
                     .fill(SURFACE_HIGH)
                     .rounding(Rounding::same(22.0))
-                    .inner_margin(Margin::symmetric(14.0, 8.0))
+                    .inner_margin(Margin::symmetric(16.0, 8.0))
                     .show(ui, |ui| {
+                        let total_w = ui.available_width();
+                        let bar_h = 60.0;
+                        let left_w = (total_w * 0.28).clamp(190.0, 290.0);
+                        let right_w = 156.0;
+                        let center_w = (total_w - left_w - right_w - 16.0).max(200.0);
+
                         ui.horizontal_centered(|ui| {
-                            // Left: Cover + Title/Artist + Like
-                            let left_w = 270.0;
+                            ui.spacing_mut().item_spacing.x = 8.0;
+
+                            // 1) Left: Cover + Title/Artist + Like
                             ui.allocate_ui_with_layout(
-                                vec2(left_w, 52.0),
+                                vec2(left_w, bar_h),
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
                                     let art = playing_track.as_ref().and_then(|t| t.artwork_url.as_deref());
                                     self.draw_artwork(ui, art, 48.0, 12.0, &client, ctx);
-                                    ui.add_space(6.0);
-                                    ui.vertical(|ui| {
-                                        if let Some(t) = &playing_track {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&t.title)
-                                                        .font(bold_font(13.5))
-                                                        .color(ON_SURFACE),
-                                                )
-                                                .truncate(),
-                                            );
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&t.artist)
-                                                        .size(12.0)
-                                                        .color(ON_SURFACE_VARIANT),
-                                                )
-                                                .truncate(),
-                                            );
-                                        } else {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&status)
-                                                        .size(12.5)
-                                                        .color(ON_SURFACE_VARIANT),
-                                                )
-                                                .truncate(),
-                                            );
-                                        }
-                                    });
+                                    ui.add_space(4.0);
+                                    let text_w = (left_w - 94.0).max(60.0);
+                                    ui.allocate_ui_with_layout(
+                                        vec2(text_w, 46.0),
+                                        Layout::top_down(Align::LEFT),
+                                        |ui| {
+                                            ui.add_space(4.0);
+                                            if let Some(t) = &playing_track {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&t.title)
+                                                            .font(bold_font(13.5))
+                                                            .color(ON_SURFACE),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&t.artist)
+                                                            .size(12.0)
+                                                            .color(ON_SURFACE_VARIANT),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            } else {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&status)
+                                                            .size(12.5)
+                                                            .color(ON_SURFACE_VARIANT),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            }
+                                        },
+                                    );
                                     if let Some(t) = &playing_track {
                                         if self.cfg.oauth_token.is_some() {
                                             let liked = liked_ids.contains(&t.id);
                                             if icons::icon_button(
                                                 ui,
-                                                30.0,
+                                                28.0,
                                                 Color32::TRANSPARENT,
                                                 SURFACE_HIGHEST,
                                                 |p, c, s, col| icons::draw_heart(p, c, s, col, liked),
@@ -616,21 +629,17 @@ impl eframe::App for ShadowCloudDesktop {
                                 },
                             );
 
-                            // Right: Volume
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let mut vol = self.player.volume;
-                                let slider = egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false);
-                                if ui.add_sized(vec2(96.0, 20.0), slider).changed() {
-                                    self.player.set_volume(vol);
-                                    self.cfg.volume = vol;
-                                    self.cfg.save();
-                                }
-                                let (vr, _) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover());
-                                icons::draw_volume(ui.painter(), vr.center(), 18.0, ON_SURFACE_VARIANT);
-
-                                // Center: Transport + Progress
-                                ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                            // 2) Center: Transport buttons + sleek progress bar
+                            ui.allocate_ui_with_layout(
+                                vec2(center_w, bar_h),
+                                Layout::top_down(Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    // Centered transport row
+                                    let btns_w = 30.0 + 32.0 + 38.0 + 32.0 + 24.0;
+                                    let pad = ((center_w - btns_w) * 0.5).max(0.0);
                                     ui.horizontal(|ui| {
+                                        ui.add_space(pad);
                                         let shuf_col = if shuffle { PRIMARY } else { ON_SURFACE_VARIANT };
                                         if icons::icon_button(
                                             ui,
@@ -670,7 +679,7 @@ impl eframe::App for ShadowCloudDesktop {
                                         let paused = self.player.is_paused();
                                         if icons::icon_button(
                                             ui,
-                                            40.0,
+                                            38.0,
                                             PRIMARY,
                                             ON_PRIMARY_CONTAINER,
                                             if paused { icons::draw_play } else { icons::draw_pause },
@@ -694,33 +703,62 @@ impl eframe::App for ShadowCloudDesktop {
                                         }
                                     });
 
-                                    // Sleek progress bar
+                                    // Centered progress bar row
                                     if let Some(t) = &playing_track {
                                         let total_s = (t.duration_ms as f32 / 1000.0).max(1.0);
-                                        let mut pos_s = self.player.position().as_secs_f32().min(total_s);
+                                        let pos_s = self.player.position().as_secs_f32().min(total_s);
+                                        let bar_w = (center_w - 92.0).clamp(100.0, 380.0);
+                                        let row_w = bar_w + 76.0;
+                                        let rpad = ((center_w - row_w) * 0.5).max(0.0);
                                         ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(fmt_sec(pos_s as u64))
-                                                    .size(10.5)
-                                                    .color(ON_SURFACE_VARIANT),
+                                            ui.add_space(rpad);
+                                            ui.allocate_ui_with_layout(
+                                                vec2(32.0, 14.0),
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(fmt_sec(pos_s as u64))
+                                                            .size(11.0)
+                                                            .color(ON_SURFACE_VARIANT),
+                                                    );
+                                                },
                                             );
-                                            let bar_w = (ui.available_width() - 46.0).clamp(120.0, 380.0);
-                                            let resp = ui.add_sized(
-                                                vec2(bar_w, 12.0),
-                                                egui::Slider::new(&mut pos_s, 0.0..=total_s).show_value(false),
-                                            );
-                                            if resp.changed() {
-                                                self.player.try_seek(Duration::from_secs_f32(pos_s));
+                                            if let Some(new_val) = m3_bar(ui, bar_w, pos_s / total_s) {
+                                                self.player
+                                                    .try_seek(Duration::from_secs_f32(new_val * total_s));
                                             }
-                                            ui.label(
-                                                RichText::new(fmt_sec(total_s as u64))
-                                                    .size(10.5)
-                                                    .color(ON_SURFACE_VARIANT),
+                                            ui.allocate_ui_with_layout(
+                                                vec2(32.0, 14.0),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(fmt_sec(total_s as u64))
+                                                            .size(11.0)
+                                                            .color(ON_SURFACE_VARIANT),
+                                                    );
+                                                },
                                             );
                                         });
                                     }
-                                });
-                            });
+                                },
+                            );
+
+                            // 3) Right: Volume icon + sleek M3 volume bar
+                            ui.allocate_ui_with_layout(
+                                vec2(right_w, bar_h),
+                                Layout::right_to_left(Align::Center),
+                                |ui| {
+                                    ui.add_space(4.0);
+                                    if let Some(v) = m3_bar(ui, 98.0, self.player.volume) {
+                                        self.player.set_volume(v);
+                                        self.cfg.volume = v;
+                                        self.cfg.save();
+                                    }
+                                    ui.add_space(4.0);
+                                    let (vr, _) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover());
+                                    icons::draw_volume(ui.painter(), vr.center(), 18.0, ON_SURFACE_VARIANT);
+                                },
+                            );
                         });
                     });
             });
@@ -1606,6 +1644,30 @@ impl ShadowCloudDesktop {
                 }
             });
     }
+}
+
+fn m3_bar(ui: &mut egui::Ui, width: f32, value: f32) -> Option<f32> {
+    let val = value.clamp(0.0, 1.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 16.0), egui::Sense::click_and_drag());
+    let track_h = 4.0;
+    let track_rect = Rect::from_center_size(rect.center(), vec2(width, track_h));
+    ui.painter().rect_filled(track_rect, 2.0, OUTLINE_VARIANT);
+
+    let fill_w = (width * val).max(0.0);
+    let fill_rect = Rect::from_min_size(track_rect.min, vec2(fill_w, track_h));
+    ui.painter().rect_filled(fill_rect, 2.0, PRIMARY);
+
+    let knob_r = if resp.hovered() || resp.dragged() { 7.0 } else { 5.5 };
+    let knob_x = rect.left() + fill_w;
+    ui.painter().circle_filled(pos2(knob_x, rect.center().y), knob_r, PRIMARY);
+
+    if resp.clicked() || resp.dragged() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let new_val = ((pos.x - rect.left()) / width).clamp(0.0, 1.0);
+            return Some(new_val);
+        }
+    }
+    None
 }
 
 fn fmt_sec(sec: u64) -> String {
