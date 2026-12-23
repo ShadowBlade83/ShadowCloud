@@ -1,0 +1,111 @@
+name: Build & Release ShadowCloud
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Accept Android SDK licenses & install platforms
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.1.0"
+
+      - name: Build release APK
+        working-directory: ShadowCloudApp
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --no-daemon
+
+      - name: Rename APK
+        run: cp ShadowCloudApp/app/build/outputs/apk/release/app-release-unsigned.apk ShadowCloud-android.apk 2>/dev/null || cp ShadowCloudApp/app/build/outputs/apk/release/*.apk ShadowCloud-android.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ShadowCloud-android
+          path: ShadowCloud-android.apk
+
+  desktop:
+    name: Desktop (${{ matrix.artifact_name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: ShadowCloud-windows-x64.exe
+            bin_path: desktop/target/release/shadowcloud.exe
+          - os: ubuntu-latest
+            artifact_name: ShadowCloud-linux-x64
+            bin_path: desktop/target/release/shadowcloud
+          - os: macos-latest
+            artifact_name: ShadowCloud-macos-arm64
+            bin_path: desktop/target/release/shadowcloud
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgtk-3-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+
+      - name: Build desktop release
+        working-directory: desktop
+        run: cargo build --release
+
+      - name: Stage binary
+        shell: bash
+        run: cp "${{ matrix.bin_path }}" "${{ matrix.artifact_name }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_name }}
+
+  release:
+    name: Publish GitHub Release
+    needs: [android, desktop]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -la artifacts
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*

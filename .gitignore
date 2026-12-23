@@ -1,0 +1,39 @@
+# Binaries & archives (shipped via GitHub Releases, never in git)
+*.apk
+*.xapk
+*.aab
+*.exe
+*.msi
+*.dmg
+*.AppImage
+*.deb
+*.rpm
+*.zip
+*.tar.gz
+
+# Decompiled / extracted original app files
+apk/
+soundcloud_src/
+
+# Android / Gradle build outputs
+ShadowCloudApp/.gradle/
+ShadowCloudApp/build/
+ShadowCloudApp/app/build/
+ShadowCloudApp/local.properties
+.android-sdk/
+.gradle-dist/
+.gradle/
+build/
+*.jks
+*.keystore
+
+# Rust / Desktop build outputs
+desktop/target/
+
+# IDE & OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+*.log

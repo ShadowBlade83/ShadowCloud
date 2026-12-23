@@ -1,0 +1,29 @@
+[package]
+name = "shadowcloud"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "ShadowCloud — Material Design 3 SoundCloud client with built-in DPI bypass (soundiya strategies)"
+
+[dependencies]
+eframe = "0.29"
+egui = "0.29"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json", "blocking"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "5"
+rodio = { version = "0.19", default-features = false, features = ["symphonia-mp3", "symphonia-aac", "symphonia-isomp4"] }
+uuid = { version = "1", features = ["v4"] }
+open = "5"
+log = "0.4"
+env_logger = { version = "0.11", default-features = false }
+rand = "0.8"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = "symbols"

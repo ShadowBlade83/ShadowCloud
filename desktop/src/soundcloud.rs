@@ -1,0 +1,319 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::time::Duration;
+
+const API: &str = "https://api-v2.soundcloud.com";
+const MOBILE_API: &str = "https://api-mobile.soundcloud.com";
+const AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Transcoding {
+    pub url: String,
+    pub protocol: String,
+    pub mime: String,
+    pub preset: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Track {
+    pub id: u64,
+    pub title: String,
+    pub artist: String,
+    pub duration_ms: u64,
+    pub authorization: String,
+    pub transcodings: Vec<Transcoding>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Playlist {
+    pub id: u64,
+    pub title: String,
+    pub artist: String,
+    pub track_count: usize,
+    pub urn: String,
+}
+
+#[derive(Clone)]
+pub struct SoundCloudClient {
+    pub client_id: String,
+    pub oauth_token: Option<String>,
+    pub proxy_url: Option<String>,
+}
+
+impl SoundCloudClient {
+    pub fn new(client_id: String, oauth_token: Option<String>, proxy_url: Option<String>) -> Self {
+        Self {
+            client_id,
+            oauth_token,
+            proxy_url,
+        }
+    }
+
+    fn build_http(&self, timeout_sec: u64) -> Result<reqwest::Client, String> {
+        let mut b = reqwest::Client::builder()
+            .user_agent(AGENT)
+            .connect_timeout(Duration::from_secs(12))
+            .timeout(Duration::from_secs(timeout_sec));
+        if let Some(p) = self.proxy_url.as_deref().filter(|s| !s.trim().is_empty()) {
+            b = b.proxy(reqwest::Proxy::all(p).map_err(|e| e.to_string())?);
+        } else {
+            b = b.no_proxy();
+        }
+        b.build().map_err(|e| e.to_string())
+    }
+
+    pub async fn get_json(&self, url: &str, params: &[(&str, &str)], auth: bool) -> Result<Value, String> {
+        let http = self.build_http(20)?;
+        let mut req = http
+            .get(url)
+            .query(&[("client_id", self.client_id.as_str())])
+            .query(params);
+        if let Some(tok) = self.oauth_token.as_deref().filter(|_| auth || self.oauth_token.is_some()) {
+            req = req.header("Authorization", format!("OAuth {tok}"));
+        }
+        let resp = req.send().await.map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status().as_u16()));
+        }
+        resp.json::<Value>().await.map_err(|e| e.to_string())
+    }
+
+    pub async fn get_me(&self) -> Result<(u64, String), String> {
+        let v = self.get_json(&format!("{API}/me"), &[], true).await?;
+        let id = v["id"].as_u64().ok_or("Токен отклонён")?;
+        let name = v["username"].as_str().unwrap_or("User").to_owned();
+        Ok((id, name))
+    }
+
+    pub async fn charts(&self, genre: &str, limit: usize) -> Result<Vec<Track>, String> {
+        let lim = limit.to_string();
+        if genre == "all-music" {
+            let v = self
+                .get_json(
+                    &format!("{API}/charts"),
+                    &[("kind", "trending"), ("genre", "soundcloud:genres:all-music"), ("limit", &lim)],
+                    false,
+                )
+                .await?;
+            let items: Vec<Value> = v["collection"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|item| if item["track"].is_object() { item["track"].clone() } else { item.clone() })
+                .collect();
+            return Ok(self.parse_tracks(&items));
+        }
+        let v = self
+            .get_json(
+                &format!("{API}/search/tracks"),
+                &[("q", genre), ("filter.genre_or_tag", genre), ("filter.created_at", "last_week"), ("limit", &lim)],
+                false,
+            )
+            .await?;
+        let items: Vec<Value> = v["collection"].as_array().cloned().unwrap_or_default();
+        Ok(self.parse_tracks(&items))
+    }
+
+    pub async fn search_tracks(&self, query: &str, limit: usize) -> Result<Vec<Track>, String> {
+        let lim = limit.to_string();
+        let v = self
+            .get_json(&format!("{API}/search/tracks"), &[("q", query), ("limit", &lim)], false)
+            .await?;
+        let items: Vec<Value> = v["collection"].as_array().cloned().unwrap_or_default();
+        Ok(self.parse_tracks(&items))
+    }
+
+    pub async fn related(&self, track_id: u64, limit: usize) -> Result<Vec<Track>, String> {
+        let lim = limit.to_string();
+        let v = self
+            .get_json(&format!("{API}/tracks/{track_id}/related"), &[("limit", &lim)], false)
+            .await?;
+        let items: Vec<Value> = v["collection"].as_array().cloned().unwrap_or_default();
+        Ok(self.parse_tracks(&items))
+    }
+
+    pub async fn liked_tracks(&self, limit: usize) -> Result<Vec<Track>, String> {
+        let (uid, _) = self.get_me().await?;
+        let lim = limit.to_string();
+        let v = self
+            .get_json(&format!("{API}/users/{uid}/track_likes"), &[("limit", &lim)], true)
+            .await?;
+        let items: Vec<Value> = v["collection"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|x| x["track"].clone())
+            .collect();
+        Ok(self.parse_tracks(&items))
+    }
+
+    pub async fn my_playlists(&self, limit: usize) -> Result<Vec<Playlist>, String> {
+        let (uid, _) = self.get_me().await?;
+        let lim = limit.to_string();
+        let v = self
+            .get_json(&format!("{API}/users/{uid}/playlists/liked_and_owned"), &[("limit", &lim)], true)
+            .await?;
+        Ok(v["collection"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                let p = if item["playlist"].is_object() { &item["playlist"] } else { item };
+                let id = p["id"].as_u64()?;
+                Some(Playlist {
+                    id,
+                    title: p["title"].as_str().unwrap_or("Playlist").to_owned(),
+                    artist: p["user"]["username"].as_str().unwrap_or("Unknown").to_owned(),
+                    track_count: p["track_count"].as_u64().unwrap_or(0) as usize,
+                    urn: p["urn"].as_str().map(str::to_owned).unwrap_or_else(|| format!("soundcloud:playlists:{id}")),
+                })
+            })
+            .collect())
+    }
+
+    pub async fn playlist_tracks(&self, playlist_id: u64) -> Result<Vec<Track>, String> {
+        let v = self.get_json(&format!("{API}/playlists/{playlist_id}"), &[], true).await?;
+        let items: Vec<Value> = v["tracks"].as_array().cloned().unwrap_or_default();
+        Ok(self.parse_tracks(&items))
+    }
+
+    pub async fn like_track(&self, track_id: u64) -> Result<(), String> {
+        let tok = self.oauth_token.as_deref().ok_or("Требуется вход")?;
+        let http = self.build_http(15)?;
+        let body = json!({ "likes": [{ "target_urn": format!("soundcloud:tracks:{track_id}") }] });
+        let resp = http
+            .post(format!("{MOBILE_API}/likes/tracks/create"))
+            .query(&[("client_id", self.client_id.as_str())])
+            .header("Authorization", format!("OAuth {tok}"))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("HTTP {}", resp.status().as_u16()))
+        }
+    }
+
+    pub async fn add_to_playlist(&self, playlist_id: u64, track_id: u64) -> Result<(), String> {
+        let tok = self.oauth_token.as_deref().ok_or("Требуется вход")?;
+        let http = self.build_http(15)?;
+        let body = json!({ "track_urn": format!("soundcloud:tracks:{track_id}") });
+        let resp = http
+            .post(format!("{MOBILE_API}/playlists/soundcloud:playlists:{playlist_id}/tracks"))
+            .query(&[("client_id", self.client_id.as_str())])
+            .header("Authorization", format!("OAuth {tok}"))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("HTTP {}", resp.status().as_u16()))
+        }
+    }
+
+    pub async fn remove_from_playlist(&self, playlist_id: u64, track_id: u64) -> Result<(), String> {
+        let tok = self.oauth_token.as_deref().ok_or("Требуется вход")?;
+        let http = self.build_http(15)?;
+        let resp = http
+            .delete(format!("{MOBILE_API}/playlists/soundcloud:playlists:{playlist_id}/tracks/soundcloud:tracks:{track_id}"))
+            .query(&[("client_id", self.client_id.as_str())])
+            .header("Authorization", format!("OAuth {tok}"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("HTTP {}", resp.status().as_u16()))
+        }
+    }
+
+    /// Resolves the best progressive MP3 stream URL (or first playable HLS URL).
+    pub async fn stream_url(&self, track: &Track) -> Result<String, String> {
+        let mut best: Vec<&Transcoding> = track
+            .transcodings
+            .iter()
+            .filter(|t| t.protocol == "progressive" && t.mime.starts_with("audio/mpeg"))
+            .collect();
+        if best.is_empty() {
+            best = track.transcodings.iter().filter(|t| t.protocol == "hls").collect();
+        }
+        let chosen = best.first().ok_or("Нет доступного потока")?;
+        let v = self
+            .get_json(&chosen.url, &[("track_authorization", &track.authorization)], false)
+            .await?;
+        v["url"].as_str().map(str::to_owned).ok_or_else(|| "Пустой URL потока".into())
+    }
+
+    pub async fn download_bytes(&self, url: &str) -> Result<Vec<u8>, String> {
+        let http = self.build_http(60)?;
+        let resp = http.get(url).send().await.map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status().as_u16()));
+        }
+        let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+        Ok(bytes.to_vec())
+    }
+
+    fn parse_tracks(&self, items: &[Value]) -> Vec<Track> {
+        items
+            .iter()
+            .filter_map(|v| {
+                let id = v["id"].as_u64()?;
+                let policy = v["policy"].as_str().unwrap_or("");
+                if policy == "BLOCK" || policy == "SNIP" {
+                    return None;
+                }
+                let transcodings: Vec<Transcoding> = v["media"]["transcodings"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|t| {
+                        Some(Transcoding {
+                            url: t["url"].as_str()?.to_owned(),
+                            protocol: t["format"]["protocol"].as_str()?.to_owned(),
+                            mime: t["format"]["mime_type"].as_str()?.to_owned(),
+                            preset: t["preset"].as_str().unwrap_or("").to_owned(),
+                        })
+                    })
+                    .collect();
+                if transcodings.is_empty() {
+                    return None;
+                }
+                Some(Track {
+                    id,
+                    title: v["title"].as_str().unwrap_or("Unknown").to_owned(),
+                    artist: v["user"]["username"].as_str().unwrap_or("Unknown").to_owned(),
+                    duration_ms: v["full_duration"]
+                        .as_u64()
+                        .or_else(|| v["duration"].as_u64())
+                        .unwrap_or(0),
+                    authorization: v["track_authorization"].as_str().unwrap_or("").to_owned(),
+                    transcodings,
+                })
+            })
+            .collect()
+    }
+}
+
+pub fn clean_token(input: &str) -> Option<String> {
+    let flat: String = input
+        .chars()
+        .map(|c| if matches!(c, ';' | '=' | '"' | '\'' | ',' | ':' | '\\' | '^') { ' ' } else { c })
+        .collect();
+    flat.split_whitespace()
+        .find(|p| {
+            let parts: Vec<&str> = p.split('-').collect();
+            parts.len() >= 4 && parts[..3].iter().all(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+        })
+        .or_else(|| {
+            flat.split_whitespace().find(|p| {
+                let parts: Vec<&str> = p.split('.').collect();
+                p.starts_with("eyJ") && p.len() >= 40 && parts.len() == 3
+            })
+        })
+        .map(str::to_owned)
+}
