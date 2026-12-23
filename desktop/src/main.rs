@@ -1,3 +1,5 @@
+mod app_icon;
+mod auth;
 mod bypass;
 mod config;
 mod covers;
@@ -42,6 +44,7 @@ enum LibTab {
 struct SharedData {
     status: String,
     charts: Vec<Track>,
+    stream_tracks: Vec<Track>,
     search_results: Vec<Track>,
     likes: Vec<Track>,
     liked_ids: HashSet<u64>,
@@ -56,6 +59,7 @@ struct SharedData {
     queue_idx: usize,
     pending_audio: Option<(Track, Vec<u8>)>,
     shuffle: bool,
+    auth_result: Option<(String, Option<String>, u64, String)>,
 }
 
 struct ShadowCloudDesktop {
@@ -65,11 +69,14 @@ struct ShadowCloudDesktop {
     player: AudioPlayer,
     shared: Arc<Mutex<SharedData>>,
     covers: CoverCache,
+    logo: egui::TextureHandle,
     tab: Tab,
     lib_tab: LibTab,
     genre: String,
     search_query: String,
     token_input: String,
+    pkce_verifier: Option<String>,
+    auth_code_input: String,
 }
 
 impl ShadowCloudDesktop {
@@ -95,6 +102,7 @@ impl ShadowCloudDesktop {
             status: format!("DPI прокси 127.0.0.1:{}", proxy.port),
             ..Default::default()
         }));
+        let logo = app_icon::logo_texture(&cc.egui_ctx);
         let app = Self {
             rt,
             proxy,
@@ -102,15 +110,19 @@ impl ShadowCloudDesktop {
             player,
             shared,
             covers: CoverCache::default(),
+            logo,
             tab: Tab::Home,
             lib_tab: LibTab::Likes,
             genre: "all-music".into(),
             search_query: String::new(),
             token_input: String::new(),
+            pkce_verifier: None,
+            auth_code_input: String::new(),
         };
         app.load_charts();
         if app.cfg.oauth_token.is_some() {
             app.load_likes();
+            app.load_stream();
         }
         app
     }
@@ -260,18 +272,40 @@ impl ShadowCloudDesktop {
         }
     }
 
+    fn load_stream(&self) {
+        let c = self.client();
+        let sh = self.shared.clone();
+        self.rt.spawn(async move {
+            if let Ok(tracks) = c.stream_feed(15).await {
+                sh.lock().unwrap().stream_tracks = tracks;
+            }
+        });
+    }
+
     fn toggle_like(&self, track_id: u64) {
         if self.cfg.oauth_token.is_none() {
             return;
         }
+        let currently_liked = self.shared.lock().unwrap().liked_ids.contains(&track_id);
         let c = self.client();
         let sh = self.shared.clone();
         self.rt.spawn(async move {
-            match c.like_track(track_id).await {
+            let res = if currently_liked {
+                c.unlike_track(track_id).await
+            } else {
+                c.like_track(track_id).await
+            };
+            match res {
                 Ok(()) => {
                     let mut s = sh.lock().unwrap();
-                    s.liked_ids.insert(track_id);
-                    s.status = "Добавлено в лайки".into();
+                    if currently_liked {
+                        s.liked_ids.remove(&track_id);
+                        s.likes.retain(|t| t.id != track_id);
+                        s.status = "Удалено из лайков".into();
+                    } else {
+                        s.liked_ids.insert(track_id);
+                        s.status = "Добавлено в лайки".into();
+                    }
                 }
                 Err(e) => sh.lock().unwrap().status = format!("Ошибка лайка: {e}"),
             }
@@ -345,6 +379,22 @@ impl eframe::App for ShadowCloudDesktop {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.covers.drain_ready(ctx);
 
+        if let Some((access, refresh, expires_at, name)) =
+            self.shared.lock().unwrap().auth_result.take()
+        {
+            self.cfg.oauth_token = Some(access);
+            self.cfg.refresh_token = refresh;
+            self.cfg.expires_at_ms = expires_at;
+            self.cfg.cached_username = Some(name.clone());
+            self.cfg.save();
+            self.pkce_verifier = None;
+            self.auth_code_input.clear();
+            self.shared.lock().unwrap().username = Some(name.clone());
+            self.shared.lock().unwrap().status = format!("Вы вошли как {name}");
+            self.load_likes();
+            self.load_stream();
+        }
+
         if let Some((track, bytes)) = self.shared.lock().unwrap().pending_audio.take() {
             match self.player.play_bytes(bytes) {
                 Ok(()) => {
@@ -375,11 +425,15 @@ impl eframe::App for ShadowCloudDesktop {
                     .inner_margin(Margin::symmetric(14.0, 18.0)),
             )
             .show(ctx, |ui| {
-                // Brand Header
+                // Brand Header (exact Android ShadowCloud launcher icon)
                 ui.horizontal(|ui| {
-                    let (badge, _) = ui.allocate_exact_size(vec2(38.0, 38.0), egui::Sense::hover());
-                    ui.painter().rect_filled(badge, 12.0, PRIMARY_CONTAINER);
-                    icons::draw_music_note(ui.painter(), badge.center(), 22.0, PRIMARY);
+                    let (badge, _) = ui.allocate_exact_size(vec2(40.0, 40.0), egui::Sense::hover());
+                    ui.painter().image(
+                        self.logo.id(),
+                        badge,
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
                     ui.add_space(6.0);
                     ui.vertical(|ui| {
                         ui.label(
@@ -929,6 +983,51 @@ impl ShadowCloudDesktop {
                 });
             });
 
+        // Radio stations (like Android HomeScreen)
+        ui.add_space(18.0);
+        ui.label(RichText::new("Радиостанции").font(bold_font(19.0)).color(ON_SURFACE));
+        ui.add_space(8.0);
+        egui::ScrollArea::horizontal()
+            .id_salt("radio_chips")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (label, query) in [
+                        ("Вечеринка", "party club"),
+                        ("Deep House", "deep house"),
+                        ("Hip-Hop Mix", "hip hop mix"),
+                        ("Lo-Fi Chill", "lofi chill beats"),
+                        ("Phonk", "phonk drift"),
+                        ("Cyberpunk", "cyberpunk synthwave"),
+                    ] {
+                        let btn = egui::Button::new(
+                            RichText::new(label).color(ON_PRIMARY_CONTAINER).font(bold_font(13.0)),
+                        )
+                        .fill(PRIMARY_CONTAINER.linear_multiply(0.7))
+                        .rounding(Rounding::same(18.0))
+                        .min_size(vec2(0.0, 34.0));
+                        if ui.add(btn).clicked() {
+                            self.search_query = query.into();
+                            self.tab = Tab::Search;
+                            self.run_search();
+                        }
+                    }
+                });
+            });
+
+        let stream_tracks = self.shared.lock().unwrap().stream_tracks.clone();
+        if !stream_tracks.is_empty() {
+            ui.add_space(20.0);
+            ui.label(
+                RichText::new("Новинки из ваших подписок")
+                    .font(bold_font(19.0))
+                    .color(ON_SURFACE),
+            );
+            ui.add_space(8.0);
+            for t in stream_tracks.iter().take(6) {
+                self.render_track_row(ui, t, &stream_tracks, client, ctx, active_id, &liked_ids);
+            }
+        }
+
         ui.add_space(22.0);
         ui.label(RichText::new("Все треки чарта").font(bold_font(19.0)).color(ON_SURFACE));
         ui.add_space(10.0);
@@ -1354,38 +1453,146 @@ impl ShadowCloudDesktop {
                     }
                 } else {
                     ui.label(
-                        RichText::new("Вставьте OAuth-токен (2-... или eyJ...) или cURL из браузера:")
-                            .color(ON_SURFACE_VARIANT),
+                        RichText::new("Официальный вход OAuth 2.0 + PKCE (как на Android):")
+                            .font(bold_font(14.0))
+                            .color(ON_SURFACE),
                     );
                     ui.add_space(6.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.token_input)
-                            .desired_width(460.0)
-                            .hint_text("2-123456-7890..."),
-                    );
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Войти через SoundCloud (OAuth 2.0)")
+                                    .font(bold_font(14.0))
+                                    .color(ON_PRIMARY),
+                            )
+                            .fill(PRIMARY)
+                            .rounding(Rounding::same(20.0))
+                            .min_size(vec2(280.0, 40.0)),
+                        )
+                        .clicked()
+                    {
+                        let pkce = auth::generate_pkce_pair();
+                        if self.cfg.device_id.is_empty() {
+                            self.cfg.device_id = uuid::Uuid::new_v4().to_string();
+                            self.cfg.save();
+                        }
+                        let url = auth::build_pkce_auth_url(&pkce.challenge, &self.cfg.device_id, "ru");
+                        self.pkce_verifier = Some(pkce.verifier);
+                        let _ = open::that(&url);
+                        self.shared.lock().unwrap().status =
+                            "Открыт браузер — после входа вставьте ссылку sc://auth?code=... ниже".into();
+                    }
+
+                    if self.pkce_verifier.is_some() {
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("После входа в браузере скопируйте ссылку (sc://auth?code=...) или сам code и вставьте сюда:")
+                                .size(12.5)
+                                .color(PRIMARY),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.auth_code_input)
+                                    .desired_width(360.0)
+                                    .hint_text("sc://auth?code=..."),
+                            );
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Завершить вход").font(bold_font(13.5)).color(ON_PRIMARY),
+                                    )
+                                    .fill(PRIMARY)
+                                    .rounding(Rounding::same(18.0)),
+                                )
+                                .clicked()
+                            {
+                                if let (Some(code), Some(verifier)) = (
+                                    auth::extract_auth_code(&self.auth_code_input),
+                                    self.pkce_verifier.clone(),
+                                ) {
+                                    let proxy_opt = if !self.cfg.upstream_proxy.trim().is_empty() {
+                                        Some(self.cfg.upstream_proxy.trim().to_owned())
+                                    } else if self.cfg.dpi_enabled
+                                        && !self.cfg.strategy.eq_ignore_ascii_case("plain")
+                                    {
+                                        Some(self.proxy.url())
+                                    } else {
+                                        None
+                                    };
+                                    let sh = self.shared.clone();
+                                    let cid = self.cfg.client_id.clone();
+                                    sh.lock().unwrap().status = "Обмениваю код на токен...".into();
+                                    self.rt.spawn(async move {
+                                        match auth::exchange_auth_code(
+                                            &code,
+                                            &verifier,
+                                            proxy_opt.as_deref(),
+                                        )
+                                        .await
+                                        {
+                                            Ok(pair) => {
+                                                let sc = SoundCloudClient::new(
+                                                    cid,
+                                                    Some(pair.access_token.clone()),
+                                                    proxy_opt,
+                                                );
+                                                let name = sc
+                                                    .get_me()
+                                                    .await
+                                                    .map(|(_, u)| u)
+                                                    .unwrap_or_else(|_| "User".into());
+                                                sh.lock().unwrap().auth_result = Some((
+                                                    pair.access_token,
+                                                    pair.refresh_token,
+                                                    pair.expires_at_ms,
+                                                    name,
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                sh.lock().unwrap().status =
+                                                    format!("Ошибка OAuth обмена: {e}");
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        });
+                    }
+
+                    ui.add_space(12.0);
+                    ui.collapsing("Или войти по готовому токену / cURL", |ui| {
+                        ui.label(
+                            RichText::new("Вставьте OAuth-токен (2-... или eyJ...) или cURL из браузера:")
+                                .color(ON_SURFACE_VARIANT),
+                        );
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.token_input)
+                                .desired_width(440.0)
+                                .hint_text("2-123456-7890..."),
+                        );
+                        ui.add_space(6.0);
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("Войти").font(bold_font(13.5)).color(ON_PRIMARY),
+                                    RichText::new("Войти по токену").color(ON_PRIMARY_CONTAINER),
                                 )
-                                .fill(PRIMARY)
+                                .fill(SURFACE_HIGH)
                                 .rounding(Rounding::same(18.0)),
                             )
                             .clicked()
                         {
                             if let Some(tok) = clean_token(&self.token_input) {
-                                self.cfg.oauth_token = Some(tok);
+                                self.cfg.oauth_token = Some(tok.clone());
                                 self.cfg.save();
                                 let c = self.client();
                                 let sh = self.shared.clone();
                                 self.rt.spawn(async move {
                                     match c.get_me().await {
                                         Ok((_, name)) => {
-                                            let mut s = sh.lock().unwrap();
-                                            s.username = Some(name.clone());
-                                            s.status = format!("Вы вошли как {name}");
+                                            sh.lock().unwrap().auth_result =
+                                                Some((tok, None, 0, name));
                                         }
                                         Err(e) => {
                                             sh.lock().unwrap().status =
@@ -1394,18 +1601,6 @@ impl ShadowCloudDesktop {
                                     }
                                 });
                             }
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Открыть SoundCloud").color(ON_PRIMARY_CONTAINER),
-                                )
-                                .fill(SURFACE_HIGH)
-                                .rounding(Rounding::same(18.0)),
-                            )
-                            .clicked()
-                        {
-                            let _ = open::that("https://soundcloud.com/");
                         }
                     });
                 }
@@ -1432,6 +1627,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("ShadowCloud")
+            .with_icon(app_icon::window_icon())
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([860.0, 560.0]),
         ..Default::default()

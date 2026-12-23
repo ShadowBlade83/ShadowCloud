@@ -26,6 +26,12 @@ pub struct AppConfig {
     pub doh_enabled: bool,
     pub upstream_proxy: String,
     pub oauth_token: Option<String>,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub expires_at_ms: u64,
+    #[serde(default)]
+    pub device_id: String,
     pub cached_username: Option<String>,
     pub client_id: String,
     pub volume: f32,
@@ -39,6 +45,9 @@ impl Default for AppConfig {
             doh_enabled: true,
             upstream_proxy: String::new(),
             oauth_token: None,
+            refresh_token: None,
+            expires_at_ms: 0,
+            device_id: uuid::Uuid::new_v4().to_string(),
             cached_username: None,
             client_id: "SSdQ80vM8nLPhbDBylHl2JFK6ElhBr9B".into(),
             volume: 0.85,

@@ -125,6 +125,46 @@ impl SoundCloudClient {
         Ok(self.parse_tracks(&items))
     }
 
+    pub async fn unlike_track(&self, track_id: u64) -> Result<(), String> {
+        let tok = self.oauth_token.as_deref().ok_or("Требуется вход")?;
+        let http = self.build_http(15)?;
+        let body = json!({ "likes": [{ "target_urn": format!("soundcloud:tracks:{track_id}") }] });
+        let resp = http
+            .post(format!("{MOBILE_API}/likes/tracks/delete"))
+            .header("Authorization", format!("OAuth {tok}"))
+            .header("Content-Type", "application/json")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("HTTP {}", resp.status().as_u16()))
+        }
+    }
+
+    pub async fn stream_feed(&self, limit: usize) -> Result<Vec<Track>, String> {
+        let lim = limit.to_string();
+        let v = self
+            .get_json(&format!("{API}/stream"), &[("limit", &lim)], true)
+            .await?;
+        let items: Vec<Value> = v["collection"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                let t = &item["track"];
+                if t.is_object() {
+                    Some(t.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        Ok(self.parse_tracks(&items))
+    }
+
     pub async fn related(&self, track_id: u64, limit: usize) -> Result<Vec<Track>, String> {
         let lim = limit.to_string();
         let v = self
