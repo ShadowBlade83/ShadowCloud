@@ -34,7 +34,8 @@ jobs:
         working-directory: ShadowCloudApp
         run: |
           chmod +x gradlew
-          ./gradlew :app:assembleRelease --no-daemon
+          VER="${GITHUB_REF_NAME#v}"
+          ./gradlew :app:assembleRelease --no-daemon -PappVersion="${VER:-1.1.6}" -PappVersionCode="${{ github.run_number }}"
 
       - name: Rename APK
         run: cp ShadowCloudApp/app/build/outputs/apk/release/app-release-unsigned.apk ShadowCloud-android.apk 2>/dev/null || cp ShadowCloudApp/app/build/outputs/apk/release/*.apk ShadowCloud-android.apk

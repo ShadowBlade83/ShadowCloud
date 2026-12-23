@@ -1,0 +1,73 @@
+name: Build & Release Android APK only
+
+on:
+  push:
+    tags:
+      - 'android-v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version name (e.g. 1.1.7)'
+        required: true
+        default: '1.1.7'
+      version_code:
+        description: 'Android versionCode (integer)'
+        required: true
+        default: '4'
+
+permissions:
+  contents: write
+
+jobs:
+  android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Accept Android SDK licenses & install platforms
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.1.0"
+
+      - name: Compute version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+            echo "code=${{ inputs.version_code }}" >> "$GITHUB_OUTPUT"
+          else
+            RAW="${GITHUB_REF_NAME#android-v}"
+            echo "version=$RAW" >> "$GITHUB_OUTPUT"
+            echo "code=${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build release APK
+        working-directory: ShadowCloudApp
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --no-daemon -PappVersion="${{ steps.ver.outputs.version }}" -PappVersionCode="${{ steps.ver.outputs.code }}"
+
+      - name: Stage APK
+        run: cp ShadowCloudApp/app/build/outputs/apk/release/app-release-unsigned.apk ShadowCloud-android.apk 2>/dev/null || cp ShadowCloudApp/app/build/outputs/apk/release/*.apk ShadowCloud-android.apk
+
+      - name: Attach APK to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/android-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: ShadowCloud-android.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ShadowCloud-android
+          path: ShadowCloud-android.apk

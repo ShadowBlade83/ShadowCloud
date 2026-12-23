@@ -13,8 +13,10 @@ android {
         applicationId = "com.shadowcloud.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.1.6"
+        val appVer = (project.findProperty("appVersion") as String?)?.removePrefix("v")?.removePrefix("V")?.ifBlank { null } ?: "1.1.6"
+        val appCode = (project.findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 3
+        versionCode = appCode
+        versionName = appVer
 
         vectorDrawables {
             useSupportLibrary = true

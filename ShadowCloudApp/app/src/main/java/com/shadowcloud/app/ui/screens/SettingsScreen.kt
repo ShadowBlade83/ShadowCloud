@@ -467,7 +467,7 @@ fun SettingsScreen(
         // About Card
         item {
             SettingsCard(title = "О приложении", icon = Icons.Rounded.Info) {
-                Text("ShadowCloud v1.0.0", style = MaterialTheme.typography.titleSmall)
+                Text("ShadowCloud v${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.titleSmall)
                 Spacer(Modifier.height(4.dp))
                 Text(
                     text = "Отдельный клиент SoundCloud (com.shadowcloud.app) в стиле Material Design 3. " +
