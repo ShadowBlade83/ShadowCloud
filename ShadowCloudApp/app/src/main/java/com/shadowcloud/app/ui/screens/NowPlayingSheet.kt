@@ -28,6 +28,7 @@ import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.LibraryAdd
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.QueueMusic
@@ -90,6 +91,7 @@ fun NowPlayingSheet(
     onToggleLike: () -> Unit,
     onAddToPlaylist: (Track) -> Unit = {},
     onJumpToIndex: (Int) -> Unit,
+    onMoveQueueItem: (Int, Int) -> Unit = { _, _ -> },
     onRemoveFromQueue: (Int) -> Unit,
     onClearQueue: () -> Unit,
     onStartRadio: (Track) -> Unit,
@@ -418,9 +420,42 @@ fun NowPlayingSheet(
                                     onClick = { onJumpToIndex(idx) }
                                 )
                             }
-                            if (idx != state.currentIndex) {
-                                IconButton(onClick = { onRemoveFromQueue(idx) }) {
-                                    Icon(Icons.Rounded.Close, contentDescription = "Remove", modifier = Modifier.size(18.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (idx > 0) {
+                                    IconButton(
+                                        onClick = { onMoveQueueItem(idx, idx - 1) },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.KeyboardArrowUp,
+                                            contentDescription = "Вверх",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                if (idx < state.queue.lastIndex) {
+                                    IconButton(
+                                        onClick = { onMoveQueueItem(idx, idx + 1) },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.KeyboardArrowDown,
+                                            contentDescription = "Вниз",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                if (idx != state.currentIndex) {
+                                    IconButton(
+                                        onClick = { onRemoveFromQueue(idx) },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Close,
+                                            contentDescription = "Remove",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
                                 }
                             }
                         }

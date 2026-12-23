@@ -168,6 +168,24 @@ class PlayerController(
         }
     }
 
+    fun moveQueueItem(fromIndex: Int, toIndex: Int) {
+        _state.update { st ->
+            if (fromIndex !in st.queue.indices || toIndex !in st.queue.indices || fromIndex == toIndex) {
+                return@update st
+            }
+            val mutable = st.queue.toMutableList()
+            val item = mutable.removeAt(fromIndex)
+            mutable.add(toIndex, item)
+            val newCurrent = when (st.currentIndex) {
+                fromIndex -> toIndex
+                in (toIndex until fromIndex) -> st.currentIndex + 1
+                in (fromIndex + 1..toIndex) -> st.currentIndex - 1
+                else -> st.currentIndex
+            }
+            st.copy(queue = mutable, currentIndex = newCurrent)
+        }
+    }
+
     fun clearQueue() {
         val current = _state.value.currentTrack
         if (current != null) {
