@@ -287,8 +287,8 @@ fun IosLiquidGlassMiniPlayer(
         ) {
             ArtworkBox(
                 url = track.highResArtwork(),
-                size = 44.dp,
-                cornerRadius = 12.dp
+                modifier = Modifier.size(44.dp),
+                shape = RoundedCornerShape(12.dp)
             )
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
