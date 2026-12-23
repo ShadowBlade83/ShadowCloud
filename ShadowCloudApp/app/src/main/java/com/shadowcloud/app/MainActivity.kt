@@ -508,7 +508,6 @@ private fun ShadowCloudRoot(
                         dpiStrategyLabel = settings.dpiStrategy.label,
                         currentTrackId = playerState.currentTrack?.id,
                         likedIds = settings.localLikedIds,
-                        localLikedTracks = localLikedTracks,
                         recentTracks = recentTracks,
                         onPlayTrack = { t, q -> app.playerController.playTrack(t, q) },
                         onToggleLike = ::handleToggleLike,
