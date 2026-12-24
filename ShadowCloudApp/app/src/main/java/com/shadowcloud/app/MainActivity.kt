@@ -48,6 +48,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import com.shadowcloud.app.data.Playlist
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -64,7 +65,9 @@ import com.shadowcloud.app.data.ResolveResult
 import com.shadowcloud.app.data.Track
 import com.shadowcloud.app.data.UiStyle
 import kotlinx.serialization.encodeToString
+import com.shadowcloud.app.ui.components.LocalTrackDownloader
 import com.shadowcloud.app.ui.components.MiniPlayerBar
+import com.shadowcloud.app.ui.components.TrackDownloader
 import com.shadowcloud.app.ui.screens.ArtistDetailScreen
 import com.shadowcloud.app.ui.screens.HomeScreen
 import com.shadowcloud.app.ui.screens.LibraryScreen
@@ -243,6 +246,25 @@ private fun ShadowCloudRoot(
         }
     }
 
+    fun handleDownloadTracksBatch(tracks: List<Track>, title: String) {
+        val missing = tracks.filter { it.id !in downloadedIds && it.id !in downloadingTrackIds }
+        if (missing.isEmpty()) {
+            showMessage("«$title» уже полностью скачан")
+            return
+        }
+        showMessage("Скачиваю «$title» (${missing.size} тр.)...")
+        scope.launch {
+            var ok = 0
+            for (t in missing) {
+                downloadingTrackIds = downloadingTrackIds + t.id
+                val res = app.offlineTrackStore.downloadTrack(app.soundCloudClient, t)
+                if (res.isSuccess) ok++
+                downloadingTrackIds = downloadingTrackIds - t.id
+            }
+            showMessage("«$title»: скачано $ok/${missing.size} в Music/ShadowCloud")
+        }
+    }
+
     fun handleToggleLike(track: Track) {
         scope.launch {
             val isNowLiked = app.settingsStore.toggleLocalLike(track.id)
@@ -375,6 +397,13 @@ private fun ShadowCloudRoot(
         }
     }
 
+    CompositionLocalProvider(
+        LocalTrackDownloader provides TrackDownloader(
+            downloadedIds = downloadedIds,
+            onDownloadTrack = ::handleDownloadTrack,
+            onDownloadTracksBatch = ::handleDownloadTracksBatch
+        )
+    ) {
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
@@ -731,5 +760,6 @@ private fun ShadowCloudRoot(
                 TextButton(onClick = { trackToAddToPlaylist = null }) { Text("Закрыть") }
             }
         )
+    }
     }
 }

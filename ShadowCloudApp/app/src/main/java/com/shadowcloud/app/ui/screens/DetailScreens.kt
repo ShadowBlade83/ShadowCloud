@@ -22,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.PersonAdd
@@ -64,6 +65,7 @@ import com.shadowcloud.app.data.Track
 import com.shadowcloud.app.data.UserProfile
 import com.shadowcloud.app.network.SoundCloudClient
 import com.shadowcloud.app.ui.components.ArtworkBox
+import com.shadowcloud.app.ui.components.LocalTrackDownloader
 import com.shadowcloud.app.ui.components.PlaylistListItem
 import com.shadowcloud.app.ui.components.TrackListItem
 import com.shadowcloud.app.ui.components.formatCount
@@ -121,6 +123,13 @@ fun PlaylistDetailScreen(
                 }
             },
             actions = {
+                val downloader = LocalTrackDownloader.current
+                val tracksToDl = playlist?.tracks.orEmpty()
+                if (tracksToDl.isNotEmpty()) {
+                    IconButton(onClick = { downloader.onDownloadTracksBatch(tracksToDl, playlist?.title ?: "Плейлист") }) {
+                        Icon(Icons.Rounded.Download, contentDescription = "Скачать весь плейлист")
+                    }
+                }
                 if (!isSystem && playlist != null) {
                     IconButton(onClick = { showAddTracksDialog = true }) {
                         Icon(Icons.Rounded.Add, contentDescription = "Add tracks")

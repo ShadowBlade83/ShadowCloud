@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Login
 import androidx.compose.material.icons.rounded.Person
@@ -56,6 +57,7 @@ import com.shadowcloud.app.data.UserProfile
 import com.shadowcloud.app.network.SoundCloudClient
 import com.shadowcloud.app.ui.components.ArtistListItem
 import com.shadowcloud.app.ui.components.ArtworkBox
+import com.shadowcloud.app.ui.components.LocalTrackDownloader
 import com.shadowcloud.app.ui.components.PlaylistListItem
 import com.shadowcloud.app.ui.components.TrackListItem
 import kotlinx.coroutines.launch
@@ -296,6 +298,12 @@ fun LibraryScreen(
                                         Spacer(Modifier.width(6.dp))
                                         Text("Перемешать")
                                     }
+                                    val dl = LocalTrackDownloader.current
+                                    androidx.compose.material3.IconButton(
+                                        onClick = { dl.onDownloadTracksBatch(localLikedTracks, "Лайки") }
+                                    ) {
+                                        Icon(Icons.Rounded.Download, contentDescription = "Скачать все лайки")
+                                    }
                                 }
                             }
                             items(localLikedTracks) { track ->
@@ -365,6 +373,12 @@ fun LibraryScreen(
                                             Icon(Icons.Rounded.Shuffle, null, modifier = Modifier.size(18.dp))
                                             Spacer(Modifier.width(6.dp))
                                             Text("Перемешать")
+                                        }
+                                        val dl = LocalTrackDownloader.current
+                                        androidx.compose.material3.IconButton(
+                                            onClick = { dl.onDownloadTracksBatch(likedTracks, "Лайки") }
+                                        ) {
+                                            Icon(Icons.Rounded.Download, contentDescription = "Скачать все лайки")
                                         }
                                     }
                                 }

@@ -18,6 +18,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.GraphicEq
@@ -41,6 +43,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -109,6 +112,14 @@ fun ArtworkBox(
     }
 }
 
+data class TrackDownloader(
+    val downloadedIds: Set<Long> = emptySet(),
+    val onDownloadTrack: (Track) -> Unit = {},
+    val onDownloadTracksBatch: (List<Track>, String) -> Unit = { _, _ -> }
+)
+
+val LocalTrackDownloader = staticCompositionLocalOf { TrackDownloader() }
+
 @Composable
 fun TrackListItem(
     track: Track,
@@ -123,6 +134,8 @@ fun TrackListItem(
     onOpenArtist: (() -> Unit)? = null,
     onShare: (() -> Unit)? = null
 ) {
+    val downloader = LocalTrackDownloader.current
+    val isDownloaded = track.id in downloader.downloadedIds
     var menuExpanded by remember { mutableStateOf(false) }
     val bg = if (isCurrent) {
         MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
@@ -227,6 +240,17 @@ fun TrackListItem(
                             onClick = { menuExpanded = false; onAddToPlaylist() }
                         )
                     }
+                    DropdownMenuItem(
+                        text = { Text(if (isDownloaded) "Удалить загрузку" else "Скачать трек") },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (isDownloaded) Icons.Rounded.DownloadDone else Icons.Rounded.Download,
+                                contentDescription = null,
+                                tint = if (isDownloaded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                            )
+                        },
+                        onClick = { menuExpanded = false; downloader.onDownloadTrack(track) }
+                    )
                     if (onRemoveFromPlaylist != null) {
                         DropdownMenuItem(
                             text = { Text("Удалить из плейлиста") },
