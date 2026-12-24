@@ -218,6 +218,10 @@ private fun ShadowCloudRoot(
     val downloadedIds = remember(downloadedTracks) { downloadedTracks.map { it.track.id }.toSet() }
     var downloadingTrackIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
 
+    fun showMessage(msg: String) {
+        scope.launch { snackbarHostState.showSnackbar(msg) }
+    }
+
     fun handleDownloadTrack(track: Track) {
         if (track.id in downloadingTrackIds) return
         if (track.id in downloadedIds) {
@@ -237,10 +241,6 @@ private fun ShadowCloudRoot(
                 }
             downloadingTrackIds = downloadingTrackIds - track.id
         }
-    }
-
-    fun showMessage(msg: String) {
-        scope.launch { snackbarHostState.showSnackbar(msg) }
     }
 
     fun handleToggleLike(track: Track) {
