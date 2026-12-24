@@ -46,6 +46,12 @@ pub struct AppConfig {
     pub local_likes: Vec<crate::soundcloud::Track>,
     #[serde(default)]
     pub downloads: Vec<DownloadedTrack>,
+    #[serde(default = "default_language")]
+    pub language: String,
+}
+
+fn default_language() -> String {
+    "system".into()
 }
 
 impl Default for AppConfig {
@@ -64,6 +70,7 @@ impl Default for AppConfig {
             volume: 0.85,
             local_likes: Vec::new(),
             downloads: Vec::new(),
+            language: default_language(),
         }
     }
 }

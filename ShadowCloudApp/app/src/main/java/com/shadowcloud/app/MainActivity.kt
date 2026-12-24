@@ -60,7 +60,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
+import com.shadowcloud.app.data.AppLanguage
 import com.shadowcloud.app.data.AppSettings
+import com.shadowcloud.app.ui.i18n.LocalAppStrings
+import com.shadowcloud.app.ui.i18n.stringsFor
 import com.shadowcloud.app.data.ResolveResult
 import com.shadowcloud.app.data.Track
 import com.shadowcloud.app.data.UiStyle
@@ -397,7 +400,9 @@ private fun ShadowCloudRoot(
         }
     }
 
+    val strings = remember(settings.language) { stringsFor(settings.language) }
     CompositionLocalProvider(
+        LocalAppStrings provides strings,
         LocalTrackDownloader provides TrackDownloader(
             downloadedIds = downloadedIds,
             onDownloadTrack = ::handleDownloadTrack,
@@ -431,25 +436,25 @@ private fun ShadowCloudRoot(
                             selected = selectedTab == 0 && detailRoute == null,
                             onClick = { detailRoute = null; selectedTab = 0 },
                             icon = { Icon(Icons.Rounded.Home, null) },
-                            label = { Text("Главная") }
+                            label = { Text(strings.tabHome) }
                         )
                         NavigationBarItem(
                             selected = selectedTab == 1 && detailRoute == null,
                             onClick = { detailRoute = null; selectedTab = 1 },
                             icon = { Icon(Icons.Rounded.Search, null) },
-                            label = { Text("Поиск") }
+                            label = { Text(strings.tabSearch) }
                         )
                         NavigationBarItem(
                             selected = selectedTab == 2 && detailRoute == null,
                             onClick = { detailRoute = null; selectedTab = 2 },
                             icon = { Icon(Icons.Rounded.LibraryMusic, null) },
-                            label = { Text("Медиатека") }
+                            label = { Text(strings.tabLibrary) }
                         )
                         NavigationBarItem(
                             selected = selectedTab == 3 && detailRoute == null,
                             onClick = { detailRoute = null; selectedTab = 3 },
                             icon = { Icon(Icons.Rounded.Settings, null) },
-                            label = { Text("Настройки") }
+                            label = { Text(strings.tabSettings) }
                         )
                     }
                 }
@@ -605,6 +610,7 @@ private fun ShadowCloudRoot(
                         },
                         onSelectTheme = { mode -> scope.launch { app.settingsStore.setThemeMode(mode) } },
                         onSelectUiStyle = { style -> scope.launch { app.settingsStore.setUiStyle(style) } },
+                        onSelectLanguage = { lang -> scope.launch { app.settingsStore.setLanguage(lang) } },
                         onToggleDynamicColor = { enabled -> scope.launch { app.settingsStore.setDynamicColor(enabled) } },
                         onToggleHighQuality = { enabled -> scope.launch { app.settingsStore.setPreferHighQuality(enabled) } },
                         onToggleAutoplay = { enabled -> scope.launch { app.settingsStore.setAutoplayRelated(enabled) } },

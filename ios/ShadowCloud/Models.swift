@@ -1,6 +1,35 @@
 import Foundation
 import SwiftUI
 
+enum AppLanguage: String, CaseIterable, Identifiable {
+    case system = "system"
+    case ru = "ru"
+    case en = "en"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .system: return "System"
+        case .ru: return "Русский"
+        case .en: return "English"
+        }
+    }
+
+    var isRussian: Bool {
+        switch self {
+        case .ru: return true
+        case .en: return false
+        case .system:
+            return Locale.preferredLanguages.first?.lowercased().hasPrefix("ru") ?? false
+        }
+    }
+
+    func tr(_ ru: String, _ en: String) -> String {
+        isRussian ? ru : en
+    }
+}
+
 enum UiStyle: String, CaseIterable, Identifiable {
     case iosLiquidGlass = "ios_glass"
     case androidMaterial = "material"

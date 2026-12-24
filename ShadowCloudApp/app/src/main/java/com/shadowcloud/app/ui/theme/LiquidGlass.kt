@@ -1,8 +1,8 @@
 package com.shadowcloud.app.ui.theme
 
 import android.os.Build
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
@@ -39,10 +39,14 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import com.shadowcloud.app.ui.i18n.LocalAppStrings
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -189,22 +193,25 @@ fun IosLiquidGlassTabBar(
     onSelectTab: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val items = remember {
+    val strings = LocalAppStrings.current
+    val items = remember(strings) {
         listOf(
-            Triple(0, Icons.Rounded.Home, "Главная"),
-            Triple(1, Icons.Rounded.Search, "Поиск"),
-            Triple(2, Icons.Rounded.LibraryMusic, "Медиатека"),
-            Triple(3, Icons.Rounded.Settings, "Настройки")
+            Triple(0, Icons.Rounded.Home, strings.tabHome),
+            Triple(1, Icons.Rounded.Search, strings.tabSearch),
+            Triple(2, Icons.Rounded.LibraryMusic, strings.tabLibrary),
+            Triple(3, Icons.Rounded.Settings, strings.tabSettings)
         )
     }
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
     val currentOnSelect by rememberUpdatedState(onSelectTab)
     val currentSelected by rememberUpdatedState(selectedTab)
 
     var isDragging by remember { mutableStateOf(false) }
-    var dragX by remember { mutableFloatStateOf(0f) }
     var lastHapticTab by remember { mutableIntStateOf(selectedTab) }
+    var initialized by remember { mutableStateOf(false) }
+    val lensOffsetPx = remember { Animatable(0f) }
 
     val lensScale by animateFloatAsState(
         targetValue = if (isDragging) 1.07f else 1f,
@@ -228,17 +235,26 @@ fun IosLiquidGlassTabBar(
         val tabWidthPx = with(density) { tabWidthDp.toPx() }
         val maxOffsetPx = tabWidthPx * (tabCount - 1)
 
-        val animatedOffsetDp by animateDpAsState(
-            targetValue = tabWidthDp * selectedTab,
-            animationSpec = spring(
-                dampingRatio = Spring.DampingRatioLowBouncy,
-                stiffness = Spring.StiffnessMediumLow
-            ),
-            label = "glass_tab_pill"
-        )
+        // Single source of truth for lens position: never jumps back to old tab on drag release
+        LaunchedEffect(selectedTab, tabWidthPx) {
+            if (tabWidthPx <= 0f) return@LaunchedEffect
+            val targetPx = selectedTab * tabWidthPx
+            if (!initialized) {
+                lensOffsetPx.snapTo(targetPx)
+                initialized = true
+            } else if (!isDragging) {
+                lensOffsetPx.animateTo(
+                    targetValue = targetPx,
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioNoBouncy,
+                        stiffness = Spring.StiffnessMedium
+                    )
+                )
+            }
+        }
 
         val activeVisualIndex = if (isDragging && tabWidthPx > 0f) {
-            (dragX / tabWidthPx).roundToInt().coerceIn(0, tabCount - 1)
+            (lensOffsetPx.value / tabWidthPx).roundToInt().coerceIn(0, tabCount - 1)
         } else {
             selectedTab
         }
@@ -261,14 +277,14 @@ fun IosLiquidGlassTabBar(
                         onDragStart = { start ->
                             isDragging = true
                             val clamped = (start.x - tabWidthPx / 2f).coerceIn(0f, maxOffsetPx)
-                            dragX = clamped
+                            scope.launch { lensOffsetPx.snapTo(clamped) }
                             lastHapticTab = (clamped / tabWidthPx).roundToInt().coerceIn(0, tabCount - 1)
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         },
                         onHorizontalDrag = { change, dragAmount ->
                             change.consume()
-                            val next = (dragX + dragAmount).coerceIn(0f, maxOffsetPx)
-                            dragX = next
+                            val next = (lensOffsetPx.value + dragAmount).coerceIn(0f, maxOffsetPx)
+                            scope.launch { lensOffsetPx.snapTo(next) }
                             val hovered = (next / tabWidthPx).roundToInt().coerceIn(0, tabCount - 1)
                             if (hovered != lastHapticTab) {
                                 lastHapticTab = hovered
@@ -276,12 +292,32 @@ fun IosLiquidGlassTabBar(
                             }
                         },
                         onDragEnd = {
-                            val target = (dragX / tabWidthPx).roundToInt().coerceIn(0, tabCount - 1)
+                            val target = (lensOffsetPx.value / tabWidthPx).roundToInt().coerceIn(0, tabCount - 1)
+                            val targetPx = target * tabWidthPx
                             isDragging = false
                             currentOnSelect(target)
+                            scope.launch {
+                                lensOffsetPx.animateTo(
+                                    targetValue = targetPx,
+                                    animationSpec = spring(
+                                        dampingRatio = Spring.DampingRatioNoBouncy,
+                                        stiffness = Spring.StiffnessMedium
+                                    )
+                                )
+                            }
                         },
                         onDragCancel = {
                             isDragging = false
+                            val targetPx = currentSelected * tabWidthPx
+                            scope.launch {
+                                lensOffsetPx.animateTo(
+                                    targetValue = targetPx,
+                                    animationSpec = spring(
+                                        dampingRatio = Spring.DampingRatioNoBouncy,
+                                        stiffness = Spring.StiffnessMedium
+                                    )
+                                )
+                            }
                         }
                     )
                 }
@@ -290,8 +326,7 @@ fun IosLiquidGlassTabBar(
             Box(
                 modifier = Modifier
                     .offset {
-                        val x = if (isDragging) dragX.roundToInt() else animatedOffsetDp.roundToPx()
-                        IntOffset(x, 0)
+                        IntOffset(lensOffsetPx.value.roundToInt(), 0)
                     }
                     .width(tabWidthDp)
                     .fillMaxHeight()

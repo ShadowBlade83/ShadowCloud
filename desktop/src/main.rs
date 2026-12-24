@@ -5,6 +5,7 @@ mod auth;
 mod bypass;
 mod config;
 mod covers;
+mod i18n;
 mod icons;
 mod player;
 mod soundcloud;
@@ -787,11 +788,12 @@ impl eframe::App for ShadowCloudDesktop {
 
                 ui.add_space(24.0);
 
+                let is_ru = i18n::resolve_is_ru(&self.cfg.language);
                 for (t, label) in [
-                    (Tab::Home, "Главная"),
-                    (Tab::Search, "Поиск"),
-                    (Tab::Library, "Медиатека"),
-                    (Tab::Settings, "Настройки"),
+                    (Tab::Home, i18n::tr(is_ru, "Главная", "Home")),
+                    (Tab::Search, i18n::tr(is_ru, "Поиск", "Search")),
+                    (Tab::Library, i18n::tr(is_ru, "Медиатека", "Library")),
+                    (Tab::Settings, i18n::tr(is_ru, "Настройки", "Settings")),
                 ] {
                     let selected = self.tab == t;
                     let (rect, resp) =
@@ -1364,7 +1366,11 @@ impl ShadowCloudDesktop {
 
     fn render_home(&mut self, ui: &mut egui::Ui, client: &SoundCloudClient, ctx: &egui::Context) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Главная").font(bold_font(28.0)).color(ON_SURFACE));
+            ui.label(
+                RichText::new(i18n::tr(i18n::resolve_is_ru(&self.cfg.language), "Главная", "Home"))
+                    .font(bold_font(28.0))
+                    .color(ON_SURFACE),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if icons::icon_button(
                     ui,
@@ -1501,7 +1507,11 @@ impl ShadowCloudDesktop {
     }
 
     fn render_search(&mut self, ui: &mut egui::Ui, client: &SoundCloudClient, ctx: &egui::Context) {
-        ui.label(RichText::new("Поиск").font(bold_font(28.0)).color(ON_SURFACE));
+        ui.label(
+            RichText::new(i18n::tr(i18n::resolve_is_ru(&self.cfg.language), "Поиск", "Search"))
+                .font(bold_font(28.0))
+                .color(ON_SURFACE),
+        );
         ui.add_space(14.0);
 
         egui::Frame::none()
@@ -1555,7 +1565,11 @@ impl ShadowCloudDesktop {
     }
 
     fn render_library(&mut self, ui: &mut egui::Ui, client: &SoundCloudClient, ctx: &egui::Context) {
-        ui.label(RichText::new("Медиатека").font(bold_font(28.0)).color(ON_SURFACE));
+        ui.label(
+            RichText::new(i18n::tr(i18n::resolve_is_ru(&self.cfg.language), "Медиатека", "Library"))
+                .font(bold_font(28.0))
+                .color(ON_SURFACE),
+        );
         ui.add_space(12.0);
 
         // Segmented pills (Лайки and Скачанные work locally even without an account!)
@@ -1989,7 +2003,56 @@ impl ShadowCloudDesktop {
     }
 
     fn render_settings(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Настройки").font(bold_font(28.0)).color(ON_SURFACE));
+        let is_ru = i18n::resolve_is_ru(&self.cfg.language);
+        ui.label(
+            RichText::new(i18n::tr(is_ru, "Настройки", "Settings"))
+                .font(bold_font(28.0))
+                .color(ON_SURFACE),
+        );
+        ui.add_space(14.0);
+
+        // Language Card
+        egui::Frame::none()
+            .fill(SURFACE_LOW)
+            .rounding(Rounding::same(22.0))
+            .inner_margin(Margin::same(20.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(i18n::tr(is_ru, "Язык интерфейса", "App Language"))
+                        .font(bold_font(17.0))
+                        .color(PRIMARY),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(i18n::tr(
+                        is_ru,
+                        "Авто: русский для RU, английский для остальных языков",
+                        "Auto: Russian for RU system locale, English otherwise",
+                    ))
+                    .color(ON_SURFACE_VARIANT)
+                    .size(12.5),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    for (code, label) in [
+                        ("system", i18n::tr(is_ru, "Система", "System")),
+                        ("ru", "Русский"),
+                        ("en", "English"),
+                    ] {
+                        let active = self.cfg.language.eq_ignore_ascii_case(code);
+                        let fill = if active { PRIMARY_CONTAINER } else { SURFACE_HIGH };
+                        let fg = if active { ON_PRIMARY_CONTAINER } else { ON_SURFACE };
+                        if ui
+                            .add(egui::Button::new(RichText::new(label).color(fg)).fill(fill).rounding(16.0))
+                            .clicked()
+                        {
+                            self.cfg.language = code.to_string();
+                            self.cfg.save();
+                        }
+                    }
+                });
+            });
         ui.add_space(14.0);
 
         // Updates Card
@@ -2006,7 +2069,8 @@ impl ShadowCloudDesktop {
                 };
                 ui.label(
                     RichText::new(format!(
-                        "Обновления — v{} ({edition})",
+                        "{} — v{} ({edition})",
+                        i18n::tr(is_ru, "Обновления", "Updates"),
                         updater::CURRENT_VERSION
                     ))
                     .font(bold_font(17.0))

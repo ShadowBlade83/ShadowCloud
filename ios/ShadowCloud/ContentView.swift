@@ -6,8 +6,13 @@ struct ContentView: View {
     @EnvironmentObject var localLikes: LocalLikesStore
 
     @AppStorage("ui_style") private var uiStyleRaw: String = UiStyle.iosLiquidGlass.rawValue
+    @AppStorage("app_language") private var languageRaw: String = AppLanguage.system.rawValue
     @State private var selectedTab: Int = 0
     @State private var showNowPlaying: Bool = false
+
+    private var appLanguage: AppLanguage {
+        AppLanguage(rawValue: languageRaw) ?? .system
+    }
 
     private var uiStyle: UiStyle {
         UiStyle(rawValue: uiStyleRaw) ?? .iosLiquidGlass
@@ -24,7 +29,7 @@ struct ContentView: View {
                 case 0: HomeTabView(isGlass: isGlass)
                 case 1: SearchTabView(isGlass: isGlass)
                 case 2: LibraryTabView(isGlass: isGlass)
-                default: SettingsTabView(uiStyleRaw: $uiStyleRaw, isGlass: isGlass)
+                default: SettingsTabView(uiStyleRaw: $uiStyleRaw, languageRaw: $languageRaw, isGlass: isGlass)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -74,10 +79,10 @@ struct ContentView: View {
     @ViewBuilder
     private var tabBar: some View {
         let items: [(Int, String, String)] = [
-            (0, "house.fill", "Главная"),
-            (1, "magnifyingglass", "Поиск"),
-            (2, "music.note.list", "Медиатека"),
-            (3, "gearshape.fill", "Настройки"),
+            (0, "house.fill", appLanguage.tr("Главная", "Home")),
+            (1, "magnifyingglass", appLanguage.tr("Поиск", "Search")),
+            (2, "music.note.list", appLanguage.tr("Медиатека", "Library")),
+            (3, "gearshape.fill", appLanguage.tr("Настройки", "Settings")),
         ]
 
         if isGlass {
@@ -576,43 +581,58 @@ struct PlaylistDetailView: View {
 
 struct SettingsTabView: View {
     @Binding var uiStyleRaw: String
+    @Binding var languageRaw: String
     let isGlass: Bool
     @EnvironmentObject var api: SoundCloudAPI
     @State private var tokenInput: String = ""
 
+    private var lang: AppLanguage { AppLanguage(rawValue: languageRaw) ?? .system }
+
     var body: some View {
         NavigationStack {
             Form {
-                Section("Стиль интерфейса") {
-                    Picker("Дизайн", selection: $uiStyleRaw) {
+                Section(lang.tr("Язык интерфейса", "App Language")) {
+                    Picker(lang.tr("Язык", "Language"), selection: $languageRaw) {
+                        ForEach(AppLanguage.allCases) { item in
+                            Text(item.label).tag(item.rawValue)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    Text(lang.tr("Авто: русский для RU, английский для остальных языков", "Auto: Russian for RU locale, English otherwise"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section(lang.tr("Стиль интерфейса", "Interface Style")) {
+                    Picker(lang.tr("Дизайн", "Design"), selection: $uiStyleRaw) {
                         ForEach(UiStyle.allCases) { style in
                             Text(style.label).tag(style.rawValue)
                         }
                     }
                     .pickerStyle(.segmented)
-                    Text(isGlass ? "Полупрозрачные вкладки Liquid Glass (по умолчанию для iPhone)" : "Классический дизайн Material Design 3 Purple (Android)")
+                    Text(isGlass ? lang.tr("Полупрозрачные вкладки Liquid Glass (по умолчанию для iPhone)", "Translucent Liquid Glass tabs (iPhone default)") : lang.tr("Классический дизайн Material Design 3 Purple (Android)", "Classic Material Design 3 Purple (Android)"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
 
-                Section("Аккаунт SoundCloud") {
+                Section(lang.tr("Аккаунт SoundCloud", "SoundCloud Account")) {
                     if api.isLoggedIn {
                         HStack {
-                            Text("Аккаунт")
+                            Text(lang.tr("Аккаунт", "Account"))
                             Spacer()
-                            Text(api.username ?? "Подключён").foregroundStyle(.secondary)
+                            Text(api.username ?? lang.tr("Подключён", "Connected")).foregroundStyle(.secondary)
                         }
-                        Button("Выйти", role: .destructive) {
+                        Button(lang.tr("Выйти", "Sign out"), role: .destructive) {
                             api.logout()
                         }
                     } else {
                         Button {
                             api.startOAuthLogin()
                         } label: {
-                            Label("Войти через SoundCloud (OAuth 2.0)", systemImage: "person.badge.key.fill")
+                            Label(lang.tr("Войти через SoundCloud (OAuth 2.0)", "Sign in with SoundCloud (OAuth 2.0)"), systemImage: "person.badge.key.fill")
                         }
-                        TextField("Или вставьте OAuth-токен (2-...)", text: $tokenInput)
-                        Button("Войти по токену") {
+                        TextField(lang.tr("Или вставьте OAuth-токен (2-...)", "Or paste OAuth token (2-...)"), text: $tokenInput)
+                        Button(lang.tr("Войти по токену", "Sign in with token")) {
                             Task { await api.loginWithToken(tokenInput) }
                         }
                     }
@@ -621,14 +641,14 @@ struct SettingsTabView: View {
                     }
                 }
 
-                Section("О приложении") {
+                Section(lang.tr("О приложении", "About")) {
                     HStack {
                         Text("ShadowCloud iOS")
                         Spacer()
                         Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.1")")
                             .foregroundStyle(.secondary)
                     }
-                    Text("Неподписанная сборка для SideStore / AltStore / TrollStore.")
+                    Text(lang.tr("Неподписанная сборка для SideStore / AltStore / TrollStore.", "Unsigned build for SideStore / AltStore / TrollStore."))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

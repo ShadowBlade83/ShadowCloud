@@ -63,7 +63,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.shadowcloud.app.data.AppLanguage
 import com.shadowcloud.app.data.AppSettings
+import com.shadowcloud.app.ui.i18n.LocalAppStrings
 import com.shadowcloud.app.data.DEFAULT_BYPASS_DOMAINS
 import com.shadowcloud.app.data.DiagnosticResult
 import com.shadowcloud.app.data.DpiStrategy
@@ -90,6 +92,7 @@ fun SettingsScreen(
     onSaveDomains: (Set<String>) -> Unit,
     onSelectTheme: (ThemeMode) -> Unit,
     onSelectUiStyle: (UiStyle) -> Unit = {},
+    onSelectLanguage: (AppLanguage) -> Unit = {},
     onToggleDynamicColor: (Boolean) -> Unit,
     onToggleHighQuality: (Boolean) -> Unit,
     onToggleAutoplay: (Boolean) -> Unit,
@@ -114,6 +117,7 @@ fun SettingsScreen(
         mutableStateOf(settings.upstreamProxy)
     }
 
+    val s = LocalAppStrings.current
     val ctx = LocalContext.current
     var checkingUpdate by remember { mutableStateOf(false) }
     var installingUpdate by remember { mutableStateOf(false) }
@@ -231,7 +235,7 @@ fun SettingsScreen(
                     Button(onClick = onOpenChromeLogin, modifier = Modifier.fillMaxWidth()) {
                         Icon(Icons.Rounded.Public, null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Войти через Google / Chrome")
+                        Text(s.signInChrome)
                     }
                     Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -241,7 +245,7 @@ fun SettingsScreen(
                         FilledTonalButton(onClick = { tokenError = null; showTokenDialog = true }, modifier = Modifier.weight(1f)) {
                             Icon(Icons.Rounded.Key, null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("По токену")
+                            Text(s.signInToken)
                         }
                     }
                     Spacer(Modifier.height(8.dp))
@@ -262,13 +266,13 @@ fun SettingsScreen(
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Ссылки sc:// (открывать по умолчанию)")
+                        Text(s.scLinksButton)
                     }
                 } else {
                     OutlinedButton(onClick = onLogout, modifier = Modifier.fillMaxWidth()) {
                         Icon(Icons.Rounded.Logout, null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Выйти из аккаунта")
+                        Text(s.signOut)
                     }
                 }
             }
@@ -276,13 +280,14 @@ fun SettingsScreen(
 
         // DPI Bypass Card
         item {
-            SettingsCard(title = "Обход DPI (soundiya)", icon = Icons.Rounded.Shield) {
+            SettingsCard(title = s.dpiCardTitle, icon = Icons.Rounded.Shield) {
                 SwitchRow(
-                    title = "Встроить обход DPI",
+                    title = s.dpiEnableTitle,
                     subtitle = if (settings.dpiBypassEnabled) {
-                        "Локальный прокси 127.0.0.1:${proxy.port} (без root и VPN)"
+                        if (s.isRu) "Локальный прокси 127.0.0.1:${proxy.port} (без root и VPN)"
+                        else "Local proxy 127.0.0.1:${proxy.port} (no root, no VPN)"
                     } else {
-                        "Выключено — прямое подключение к SoundCloud"
+                        s.dpiOffSubtitle
                     },
                     checked = settings.dpiBypassEnabled,
                     onCheckedChange = onToggleDpi
@@ -424,8 +429,33 @@ fun SettingsScreen(
 
         // Appearance Card
         item {
-            SettingsCard(title = "Внешний вид", icon = Icons.Rounded.Palette) {
-                Text("Стиль интерфейса", style = MaterialTheme.typography.titleSmall)
+            SettingsCard(title = s.appearanceTitle, icon = Icons.Rounded.Palette) {
+                Text(s.languageTitle, style = MaterialTheme.typography.titleSmall)
+                Text(
+                    s.languageSubtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(6.dp))
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    AppLanguage.entries.forEachIndexed { idx, lang ->
+                        SegmentedButton(
+                            selected = settings.language == lang,
+                            onClick = { onSelectLanguage(lang) },
+                            shape = SegmentedButtonDefaults.itemShape(idx, AppLanguage.entries.size)
+                        ) {
+                            Text(
+                                when (lang) {
+                                    AppLanguage.SYSTEM -> s.langSystem
+                                    AppLanguage.RU -> s.langRu
+                                    AppLanguage.EN -> s.langEn
+                                }
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Text(s.uiStyleLabel, style = MaterialTheme.typography.titleSmall)
                 Spacer(Modifier.height(6.dp))
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                     UiStyle.entries.forEachIndexed { idx, style ->
@@ -445,13 +475,13 @@ fun SettingsScreen(
                             selected = settings.themeMode == mode,
                             onClick = { onSelectTheme(mode) },
                             shape = SegmentedButtonDefaults.itemShape(idx, ThemeMode.entries.size)
-                        ) { Text(mode.label) }
+                        ) { Text(s.themeLabel(mode)) }
                     }
                 }
                 Spacer(Modifier.height(10.dp))
                 SwitchRow(
-                    title = "Динамические цвета Material You",
-                    subtitle = "Палитра под обои системы (Android 12+)",
+                    title = s.dynamicColorsTitle,
+                    subtitle = s.dynamicColorsSubtitle,
                     checked = settings.dynamicColor,
                     onCheckedChange = onToggleDynamicColor
                 )
@@ -465,16 +495,16 @@ fun SettingsScreen(
             val ignoringBattery = remember(context) {
                 powerManager?.isIgnoringBatteryOptimizations(context.packageName) ?: false
             }
-            SettingsCard(title = "Воспроизведение", icon = Icons.Rounded.Tune) {
+            SettingsCard(title = s.playbackTitle, icon = Icons.Rounded.Tune) {
                 SwitchRow(
-                    title = "Максимальное качество (AAC 160 kbps)",
-                    subtitle = "Приоритет HLS AAC над MP3",
+                    title = s.highQualityTitle,
+                    subtitle = s.highQualitySubtitle,
                     checked = settings.preferHighQuality,
                     onCheckedChange = onToggleHighQuality
                 )
                 SwitchRow(
-                    title = "Автоподбор похожих треков",
-                    subtitle = "Продолжать играть радио, когда очередь закончится",
+                    title = s.autoplayTitle,
+                    subtitle = s.autoplaySubtitle,
                     checked = settings.autoplayRelated,
                     onCheckedChange = onToggleAutoplay
                 )
@@ -492,22 +522,18 @@ fun SettingsScreen(
                     },
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        if (ignoringBattery) "Работа в фоне разрешена (батарея без ограничений)"
-                        else "Отключить оптимизацию батареи (для фона)"
-                    )
+                    Text(if (ignoringBattery) s.batteryAllowed else s.batteryRequest)
                 }
             }
         }
 
         // About Card
         item {
-            SettingsCard(title = "О приложении", icon = Icons.Rounded.Info) {
+            SettingsCard(title = s.aboutTitle, icon = Icons.Rounded.Info) {
                 Text("ShadowCloud v${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.titleSmall)
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "Отдельный клиент SoundCloud (com.shadowcloud.app) в стиле Material Design 3. " +
-                        "API v2 и встроенный DPI-обход основаны на github.com/ShadowBlade83/soundiya.",
+                    text = s.aboutBody,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

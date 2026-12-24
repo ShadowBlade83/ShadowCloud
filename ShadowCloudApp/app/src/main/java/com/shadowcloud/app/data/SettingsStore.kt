@@ -44,6 +44,23 @@ enum class ThemeMode(val key: String, val label: String) {
     }
 }
 
+enum class AppLanguage(val key: String, val label: String) {
+    SYSTEM("system", "System / Системный"),
+    RU("ru", "Русский"),
+    EN("en", "English");
+
+    fun isRussian(): Boolean = when (this) {
+        RU -> true
+        EN -> false
+        SYSTEM -> java.util.Locale.getDefault().language.equals("ru", ignoreCase = true)
+    }
+
+    companion object {
+        fun fromKey(key: String?): AppLanguage =
+            entries.firstOrNull { it.key.equals(key, ignoreCase = true) } ?: SYSTEM
+    }
+}
+
 enum class UiStyle(val key: String, val label: String) {
     MATERIAL("material", "Android Material 3"),
     IOS_LIQUID_GLASS("ios_glass", "iOS Liquid Glass");
@@ -69,6 +86,7 @@ data class AppSettings(
     val cachedAvatarUrl: String? = null,
     val themeMode: ThemeMode = ThemeMode.DARK,
     val uiStyle: UiStyle = UiStyle.MATERIAL,
+    val language: AppLanguage = AppLanguage.SYSTEM,
     val dynamicColor: Boolean = false,
     val autoplayRelated: Boolean = true,
     val preferHighQuality: Boolean = true,
@@ -124,6 +142,7 @@ class SettingsStore(private val context: Context) {
         val CACHED_AVATAR_URL = stringPreferencesKey("cached_avatar_url")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val UI_STYLE = stringPreferencesKey("ui_style")
+        val LANGUAGE = stringPreferencesKey("language")
         val DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
         val AUTOPLAY_RELATED = booleanPreferencesKey("autoplay_related")
         val PREFER_HIGH_QUALITY = booleanPreferencesKey("prefer_high_quality")
@@ -152,6 +171,7 @@ class SettingsStore(private val context: Context) {
             cachedAvatarUrl = prefs[Keys.CACHED_AVATAR_URL]?.takeIf { it.isNotBlank() },
             themeMode = ThemeMode.fromKey(prefs[Keys.THEME_MODE]),
             uiStyle = UiStyle.fromKey(prefs[Keys.UI_STYLE]),
+            language = AppLanguage.fromKey(prefs[Keys.LANGUAGE]),
             dynamicColor = prefs[Keys.DYNAMIC_COLOR] ?: false,
             autoplayRelated = prefs[Keys.AUTOPLAY_RELATED] ?: true,
             preferHighQuality = prefs[Keys.PREFER_HIGH_QUALITY] ?: true,
@@ -257,6 +277,10 @@ class SettingsStore(private val context: Context) {
 
     suspend fun setUiStyle(style: UiStyle) {
         context.dataStore.edit { it[Keys.UI_STYLE] = style.key }
+    }
+
+    suspend fun setLanguage(language: AppLanguage) {
+        context.dataStore.edit { it[Keys.LANGUAGE] = language.key }
     }
 
     suspend fun setLocalLikedTracksJson(json: String) {
