@@ -20,6 +20,13 @@ pub const DEFAULT_DOMAINS: &[&str] = &[
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DownloadedTrack {
+    pub track: crate::soundcloud::Track,
+    pub path: String,
+    pub extension: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
     pub dpi_enabled: bool,
     pub strategy: String,
@@ -37,6 +44,8 @@ pub struct AppConfig {
     pub volume: f32,
     #[serde(default)]
     pub local_likes: Vec<crate::soundcloud::Track>,
+    #[serde(default)]
+    pub downloads: Vec<DownloadedTrack>,
 }
 
 impl Default for AppConfig {
@@ -54,6 +63,7 @@ impl Default for AppConfig {
             client_id: "SSdQ80vM8nLPhbDBylHl2JFK6ElhBr9B".into(),
             volume: 0.85,
             local_likes: Vec::new(),
+            downloads: Vec::new(),
         }
     }
 }
@@ -64,6 +74,15 @@ impl AppConfig {
         let dir = base.join("ShadowCloud");
         let _ = std::fs::create_dir_all(&dir);
         dir.join("config.json")
+    }
+
+    pub fn downloads_dir() -> PathBuf {
+        let base = dirs::audio_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let dir = base.join("ShadowCloud");
+        let _ = std::fs::create_dir_all(&dir);
+        dir
     }
 
     pub fn load() -> Self {

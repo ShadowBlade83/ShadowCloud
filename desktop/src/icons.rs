@@ -19,11 +19,8 @@ pub const VOLUME_UP: &str = "\u{e050}";
 pub const ARROW_BACK: &str = "\u{e5c4}";
 pub const EXPAND_LESS: &str = "\u{e5ce}";
 pub const EXPAND_MORE: &str = "\u{e5cf}";
-#[allow(dead_code)]
-pub const PLAYLIST_ADD: &str = "\u{e03b}";
-#[allow(dead_code)]
-pub const ADD: &str = "\u{e145}";
-#[allow(dead_code)]
+pub const DOWNLOAD: &str = "\u{f090}";
+pub const DOWNLOAD_DONE: &str = "\u{f091}";
 pub const DELETE: &str = "\u{e872}";
 #[allow(dead_code)]
 pub const RADIO: &str = "\u{e03e}";
@@ -110,6 +107,20 @@ pub fn draw_chevron_up(p: &Painter, c: Pos2, s: f32, color: Color32) {
 
 pub fn draw_chevron_down(p: &Painter, c: Pos2, s: f32, color: Color32) {
     draw_glyph(p, c, s * 1.35, color, EXPAND_MORE);
+}
+
+pub fn draw_download(p: &Painter, c: Pos2, s: f32, color: Color32, done: bool) {
+    draw_glyph(
+        p,
+        c,
+        s * 1.15,
+        color,
+        if done { DOWNLOAD_DONE } else { DOWNLOAD },
+    );
+}
+
+pub fn draw_delete(p: &Painter, c: Pos2, s: f32, color: Color32) {
+    draw_glyph(p, c, s * 1.12, color, DELETE);
 }
 
 pub fn icon_button(

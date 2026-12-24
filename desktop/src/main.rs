@@ -41,6 +41,7 @@ enum Tab {
 enum LibTab {
     Likes,
     Playlists,
+    Downloads,
 }
 
 #[derive(Default)]
@@ -59,6 +60,7 @@ struct SharedData {
     diag_log: Vec<String>,
     playing_track: Option<Track>,
     queue: Vec<Track>,
+    unshuffled_queue: Vec<Track>,
     queue_idx: usize,
     pending_audio: Option<(Track, Vec<u8>)>,
     shuffle: bool,
@@ -68,6 +70,8 @@ struct SharedData {
     update_busy: bool,
     should_exit_for_update: bool,
     incoming_auth_uri: Option<String>,
+    download_done: Option<(Track, String, String)>,
+    downloading_ids: HashSet<u64>,
 }
 
 struct ShadowCloudDesktop {
@@ -280,6 +284,24 @@ impl ShadowCloudDesktop {
             s.playing_track = Some(track.clone());
             s.status = format!("Загрузка: {} — {}", track.artist, track.title);
         }
+
+        // Play offline file directly from disk if already downloaded!
+        if let Some(dl) = self
+            .cfg
+            .downloads
+            .iter()
+            .find(|d| d.track.id == track.id && std::path::Path::new(&d.path).exists())
+        {
+            let path = dl.path.clone();
+            let ext = dl.extension.to_uppercase();
+            if let Ok(bytes) = std::fs::read(&path) {
+                let mut s = self.shared.lock().unwrap();
+                s.pending_audio = Some((track, bytes));
+                s.status = format!("Офлайн ({ext})");
+                return;
+            }
+        }
+
         let c = self.client();
         let sh = self.shared.clone();
         self.rt.spawn(async move {
@@ -289,6 +311,97 @@ impl ShadowCloudDesktop {
                     s.pending_audio = Some((track, bytes));
                 }
                 Err(e) => sh.lock().unwrap().status = format!("Ошибка аудио: {e}"),
+            }
+        });
+    }
+
+    fn toggle_shuffle_queue(s: &mut SharedData) {
+        if !s.shuffle {
+            s.unshuffled_queue = s.queue.clone();
+            s.shuffle = true;
+            if s.queue.len() > 1 {
+                let cur = s.playing_track.as_ref().map(|t| t.id);
+                s.queue.shuffle(&mut rand::thread_rng());
+                if let Some(cid) = cur {
+                    if let Some(pos) = s.queue.iter().position(|t| t.id == cid) {
+                        s.queue.swap(0, pos);
+                        s.queue_idx = 0;
+                    }
+                }
+            }
+        } else {
+            s.shuffle = false;
+            if !s.unshuffled_queue.is_empty() {
+                let cur = s.playing_track.as_ref().map(|t| t.id);
+                s.queue = std::mem::take(&mut s.unshuffled_queue);
+                if let Some(cid) = cur {
+                    if let Some(pos) = s.queue.iter().position(|t| t.id == cid) {
+                        s.queue_idx = pos;
+                    }
+                }
+            }
+        }
+    }
+
+    fn download_track(&mut self, track: Track) {
+        // Toggle: if already downloaded, delete local file
+        if let Some(pos) = self.cfg.downloads.iter().position(|d| d.track.id == track.id) {
+            let entry = self.cfg.downloads.remove(pos);
+            let _ = std::fs::remove_file(&entry.path);
+            self.cfg.save();
+            self.shared.lock().unwrap().status = format!("Загрузка удалена: {}", track.title);
+            return;
+        }
+        {
+            let mut s = self.shared.lock().unwrap();
+            if s.downloading_ids.contains(&track.id) {
+                return;
+            }
+            s.downloading_ids.insert(track.id);
+            s.status = format!("Скачиваю «{}»...", track.title);
+        }
+        let c = self.client();
+        let sh = self.shared.clone();
+        self.rt.spawn(async move {
+            match c.download_track_audio(&track).await {
+                Ok(bytes) => {
+                    let is_mp4 = bytes.len() >= 12 && &bytes[4..8] == b"ftyp";
+                    let ext = if is_mp4 { "m4a" } else { "mp3" };
+                    let raw_name = format!("{} - {}", track.artist, track.title);
+                    let safe: String = raw_name
+                        .chars()
+                        .map(|ch| {
+                            if matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                                '_'
+                            } else {
+                                ch
+                            }
+                        })
+                        .take(90)
+                        .collect();
+                    let dest = config::AppConfig::downloads_dir().join(format!("{safe}.{ext}"));
+                    match std::fs::write(&dest, &bytes) {
+                        Ok(()) => {
+                            let mut s = sh.lock().unwrap();
+                            s.downloading_ids.remove(&track.id);
+                            s.download_done = Some((
+                                track,
+                                dest.display().to_string(),
+                                ext.to_owned(),
+                            ));
+                        }
+                        Err(e) => {
+                            let mut s = sh.lock().unwrap();
+                            s.downloading_ids.remove(&track.id);
+                            s.status = format!("Ошибка сохранения: {e}");
+                        }
+                    }
+                }
+                Err(e) => {
+                    let mut s = sh.lock().unwrap();
+                    s.downloading_ids.remove(&track.id);
+                    s.status = format!("Ошибка скачивания: {e}");
+                }
             }
         });
     }
@@ -578,6 +691,22 @@ impl eframe::App for ShadowCloudDesktop {
             if self.pkce_verifier.is_some() {
                 self.complete_pkce_login(&uri);
             }
+        }
+
+        let dl_done = { self.shared.lock().unwrap().download_done.take() };
+        if let Some((track, path, ext)) = dl_done {
+            self.cfg.downloads.retain(|d| d.track.id != track.id);
+            self.cfg.downloads.insert(
+                0,
+                config::DownloadedTrack {
+                    track: track.clone(),
+                    path,
+                    extension: ext.clone(),
+                },
+            );
+            self.cfg.save();
+            self.shared.lock().unwrap().status =
+                format!("Скачано ({}): {}", ext.to_uppercase(), track.title);
         }
 
         let auth_res = { self.shared.lock().unwrap().auth_result.take() };
@@ -890,17 +1019,7 @@ impl eframe::App for ShadowCloudDesktop {
                                         .clicked()
                                         {
                                             let mut s = self.shared.lock().unwrap();
-                                            s.shuffle = !s.shuffle;
-                                            if s.shuffle && s.queue.len() > 1 {
-                                                let cur = s.playing_track.as_ref().map(|t| t.id);
-                                                s.queue.shuffle(&mut rand::thread_rng());
-                                                if let Some(cid) = cur {
-                                                    if let Some(pos) = s.queue.iter().position(|t| t.id == cid) {
-                                                        s.queue.swap(0, pos);
-                                                        s.queue_idx = 0;
-                                                    }
-                                                }
-                                            }
+                                            Self::toggle_shuffle_queue(&mut s);
                                         }
                                         if icons::icon_button(
                                             ui,
@@ -1439,9 +1558,13 @@ impl ShadowCloudDesktop {
         ui.label(RichText::new("Медиатека").font(bold_font(28.0)).color(ON_SURFACE));
         ui.add_space(12.0);
 
-        // Segmented pills (Лайки work locally even without an account!)
+        // Segmented pills (Лайки and Скачанные work locally even without an account!)
         ui.horizontal(|ui| {
-            for (lt, label) in [(LibTab::Likes, "Лайки"), (LibTab::Playlists, "Плейлисты")] {
+            for (lt, label) in [
+                (LibTab::Likes, "Лайки"),
+                (LibTab::Playlists, "Плейлисты"),
+                (LibTab::Downloads, "Скачанные"),
+            ] {
                 let active = self.lib_tab == lt;
                 let btn = egui::Button::new(
                     RichText::new(label)
@@ -1509,6 +1632,101 @@ impl ShadowCloudDesktop {
                 }
                 for t in &likes {
                     self.render_track_row(ui, t, &likes, client, ctx, active_id, &liked_ids);
+                }
+            }
+            LibTab::Downloads => {
+                let dls = self.cfg.downloads.clone();
+                ui.horizontal(|ui| {
+                    if !dls.is_empty() {
+                        let tracks: Vec<Track> = dls.iter().map(|d| d.track.clone()).collect();
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Слушать всё").font(bold_font(13.5)).color(ON_PRIMARY),
+                                )
+                                .fill(PRIMARY)
+                                .rounding(Rounding::same(20.0))
+                                .min_size(vec2(140.0, 38.0)),
+                            )
+                            .clicked()
+                        {
+                            self.play_track(tracks[0].clone(), tracks.clone());
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Перемешать")
+                                        .font(bold_font(13.5))
+                                        .color(ON_PRIMARY_CONTAINER),
+                                )
+                                .fill(SECONDARY_CONTAINER)
+                                .rounding(Rounding::same(20.0))
+                                .min_size(vec2(140.0, 38.0)),
+                            )
+                            .clicked()
+                        {
+                            let mut shuffled = tracks.clone();
+                            shuffled.shuffle(&mut rand::thread_rng());
+                            {
+                                let mut s = self.shared.lock().unwrap();
+                                s.unshuffled_queue = tracks;
+                                s.shuffle = true;
+                            }
+                            self.play_track(shuffled[0].clone(), shuffled);
+                        }
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Открыть папку")
+                                    .font(bold_font(13.0))
+                                    .color(ON_PRIMARY_CONTAINER),
+                            )
+                            .fill(SURFACE_HIGH)
+                            .rounding(Rounding::same(20.0))
+                            .min_size(vec2(140.0, 38.0)),
+                        )
+                        .clicked()
+                    {
+                        let _ = open::that(config::AppConfig::downloads_dir());
+                    }
+                });
+                ui.add_space(12.0);
+                if dls.is_empty() {
+                    ui.label(
+                        RichText::new("Скачанных треков пока нет. Нажмите иконку загрузки в плеере, чтобы слушать офлайн.")
+                            .color(ON_SURFACE_VARIANT),
+                    );
+                } else {
+                    let tracks: Vec<Track> = dls.iter().map(|d| d.track.clone()).collect();
+                    let mut remove_id: Option<u64> = None;
+                    for dl in &dls {
+                        ui.horizontal(|ui| {
+                            ui.allocate_ui(vec2((ui.available_width() - 42.0).max(160.0), 66.0), |ui| {
+                                self.render_track_row(ui, &dl.track, &tracks, client, ctx, active_id, &liked_ids);
+                            });
+                            if icons::icon_button(
+                                ui,
+                                32.0,
+                                SURFACE_HIGH,
+                                PRIMARY_CONTAINER,
+                                icons::draw_delete,
+                                ON_SURFACE_VARIANT,
+                            )
+                            .on_hover_text("Удалить загрузку")
+                            .clicked()
+                            {
+                                remove_id = Some(dl.track.id);
+                            }
+                        });
+                    }
+                    if let Some(id) = remove_id {
+                        if let Some(pos) = self.cfg.downloads.iter().position(|d| d.track.id == id) {
+                            let entry = self.cfg.downloads.remove(pos);
+                            let _ = std::fs::remove_file(&entry.path);
+                            self.cfg.save();
+                        }
+                    }
                 }
             }
             LibTab::Playlists => {
@@ -1684,6 +1902,20 @@ impl ShadowCloudDesktop {
                 {
                     self.toggle_like(track.id);
                 }
+                let is_dl = self.cfg.downloads.iter().any(|d| d.track.id == track.id);
+                if icons::icon_button(
+                    ui,
+                    38.0,
+                    SURFACE_HIGH,
+                    PRIMARY_CONTAINER,
+                    |p, c, s, col| icons::draw_download(p, c, s, col, is_dl),
+                    if is_dl { PRIMARY } else { ON_SURFACE_VARIANT },
+                )
+                .on_hover_text(if is_dl { "Удалить загрузку" } else { "Скачать трек" })
+                .clicked()
+                {
+                    self.download_track(track.clone());
+                }
             });
         });
 
@@ -1731,7 +1963,7 @@ impl ShadowCloudDesktop {
                 .clicked()
                 {
                     let mut s = self.shared.lock().unwrap();
-                    s.shuffle = !s.shuffle;
+                    Self::toggle_shuffle_queue(&mut s);
                 }
                 if icons::icon_button(ui, 48.0, SURFACE_HIGH, PRIMARY_CONTAINER, icons::draw_prev, ON_SURFACE).clicked() {
                     self.play_offset(-1);

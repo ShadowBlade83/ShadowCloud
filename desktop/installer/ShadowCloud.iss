@@ -23,6 +23,8 @@ OutputBaseFilename=ShadowCloud-windows-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=ShadowCloud.ico
+UninstallDisplayIcon={app}\{#MyAppExeName}
 CloseApplications=yes
 RestartApplications=yes
 

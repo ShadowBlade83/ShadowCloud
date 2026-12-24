@@ -5,6 +5,7 @@ import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import com.shadowcloud.app.data.OfflineTrackStore
 import com.shadowcloud.app.data.SettingsStore
 import com.shadowcloud.app.network.DpiBypassProxy
 import com.shadowcloud.app.network.SoundCloudClient
@@ -18,6 +19,8 @@ class ShadowCloudApp : Application(), SingletonImageLoader.Factory {
 
     lateinit var settingsStore: SettingsStore
         private set
+    lateinit var offlineTrackStore: OfflineTrackStore
+        private set
     lateinit var dpiProxy: DpiBypassProxy
         private set
     lateinit var soundCloudClient: SoundCloudClient
@@ -30,9 +33,10 @@ class ShadowCloudApp : Application(), SingletonImageLoader.Factory {
     override fun onCreate() {
         super.onCreate()
         settingsStore = SettingsStore(this)
+        offlineTrackStore = OfflineTrackStore(this)
         dpiProxy = DpiBypassProxy().apply { start() }
         soundCloudClient = SoundCloudClient(dpiProxy, settingsStore)
-        playerController = PlayerController(this, soundCloudClient, settingsStore)
+        playerController = PlayerController(this, soundCloudClient, settingsStore, offlineTrackStore)
 
         // Keep proxy and API client synchronized with persisted settings in real time.
         appScope.launch {

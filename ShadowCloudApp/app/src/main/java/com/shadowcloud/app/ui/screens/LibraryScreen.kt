@@ -17,6 +17,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Login
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -29,9 +31,9 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -47,6 +49,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.shadowcloud.app.data.DownloadedTrack
 import com.shadowcloud.app.data.Playlist
 import com.shadowcloud.app.data.Track
 import com.shadowcloud.app.data.UserProfile
@@ -67,9 +70,11 @@ fun LibraryScreen(
     currentTrackId: Long?,
     likedIds: Set<Long>,
     localLikedTracks: List<Track> = emptyList(),
+    downloadedTracks: List<DownloadedTrack> = emptyList(),
     recentTracks: List<Track>,
     onPlayTrack: (Track, List<Track>) -> Unit,
     onToggleLike: (Track) -> Unit,
+    onDeleteDownload: (Long) -> Unit = {},
     onAddToQueue: (Track) -> Unit,
     onAddToPlaylist: (Track) -> Unit = {},
     onStartRadio: (Track) -> Unit,
@@ -91,7 +96,7 @@ fun LibraryScreen(
     var newPlaylistTitle by remember { mutableStateOf("") }
 
     fun loadData(isRefresh: Boolean = false) {
-        if (!isLoggedIn || tabIndex == 3) return
+        if (!isLoggedIn || tabIndex == 3 || tabIndex == 4) return
         scope.launch {
             if (isRefresh) refreshing = true else loading = true
             error = null
@@ -156,8 +161,8 @@ fun LibraryScreen(
             }
         }
 
-        TabRow(selectedTabIndex = tabIndex) {
-            listOf("Лайки", "Плейлисты", "Подписки", "История").forEachIndexed { idx, label ->
+        ScrollableTabRow(selectedTabIndex = tabIndex, edgePadding = 12.dp) {
+            listOf("Лайки", "Плейлисты", "Подписки", "История", "Скачанные").forEachIndexed { idx, label ->
                 Tab(selected = tabIndex == idx, onClick = { tabIndex = idx }, text = { Text(label) })
             }
         }
@@ -168,6 +173,69 @@ fun LibraryScreen(
             modifier = Modifier.fillMaxSize()
         ) {
             when {
+                tabIndex == 4 -> {
+                    if (downloadedTracks.isEmpty()) {
+                        Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                            Text(
+                                "Скачанных треков пока нет. Нажмите иконку загрузки в плеере, чтобы слушать офлайн и сохранить MP3 в папку Music/ShadowCloud.",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else {
+                        val tracks = downloadedTracks.map { it.track }
+                        LazyColumn(contentPadding = PaddingValues(top = 8.dp, bottom = 120.dp, start = 8.dp, end = 8.dp)) {
+                            item {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Button(
+                                        onClick = { onPlayTrack(tracks.first(), tracks) },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Слушать")
+                                    }
+                                    FilledTonalButton(
+                                        onClick = {
+                                            val shuffled = tracks.shuffled()
+                                            onPlayTrack(shuffled.first(), shuffled)
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(Icons.Rounded.Shuffle, null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Перемешать")
+                                    }
+                                }
+                            }
+                            items(downloadedTracks, key = { it.track.id }) { dl ->
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(modifier = Modifier.weight(1f)) {
+                                        TrackListItem(
+                                            track = dl.track,
+                                            isCurrent = dl.track.id == currentTrackId,
+                                            isLiked = dl.track.id in likedIds,
+                                            onClick = { onPlayTrack(dl.track, tracks) },
+                                            onToggleLike = { onToggleLike(dl.track) },
+                                            onAddToQueue = { onAddToQueue(dl.track) },
+                                            onAddToPlaylist = { onAddToPlaylist(dl.track) },
+                                            onStartRadio = { onStartRadio(dl.track) },
+                                            onOpenArtist = { onOpenArtist(dl.track.artistId) },
+                                            onShare = { onShare(dl.track) }
+                                        )
+                                    }
+                                    androidx.compose.material3.IconButton(onClick = { onDeleteDownload(dl.track.id) }) {
+                                        Icon(Icons.Rounded.Delete, contentDescription = "Удалить загрузку", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 tabIndex == 3 -> {
                     if (recentTracks.isEmpty()) {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {

@@ -214,6 +214,30 @@ private fun ShadowCloudRoot(
             emptyList()
         }
     }
+    val downloadedTracks by app.offlineTrackStore.downloads.collectAsState()
+    val downloadedIds = remember(downloadedTracks) { downloadedTracks.map { it.track.id }.toSet() }
+    var downloadingTrackIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+
+    fun handleDownloadTrack(track: Track) {
+        if (track.id in downloadingTrackIds) return
+        if (track.id in downloadedIds) {
+            app.offlineTrackStore.deleteDownload(track.id)
+            showMessage("Загрузка удалена")
+            return
+        }
+        downloadingTrackIds = downloadingTrackIds + track.id
+        showMessage("Скачиваю «${track.title}»...")
+        scope.launch {
+            app.offlineTrackStore.downloadTrack(app.soundCloudClient, track)
+                .onSuccess { dl ->
+                    showMessage("Скачано (${dl.extension.uppercase()}) в Music/ShadowCloud")
+                }
+                .onFailure { e ->
+                    showMessage("Ошибка скачивания: ${e.message}")
+                }
+            downloadingTrackIds = downloadingTrackIds - track.id
+        }
+    }
 
     fun showMessage(msg: String) {
         scope.launch { snackbarHostState.showSnackbar(msg) }
@@ -507,9 +531,14 @@ private fun ShadowCloudRoot(
                         currentTrackId = playerState.currentTrack?.id,
                         likedIds = settings.localLikedIds,
                         localLikedTracks = localLikedTracks,
+                        downloadedTracks = downloadedTracks,
                         recentTracks = recentTracks,
                         onPlayTrack = { t, q -> app.playerController.playTrack(t, q) },
                         onToggleLike = ::handleToggleLike,
+                        onDeleteDownload = { id ->
+                            app.offlineTrackStore.deleteDownload(id)
+                            showMessage("Загрузка удалена")
+                        },
                         onAddToQueue = { app.playerController.addToQueue(it); showMessage("Добавлено в очередь") },
                         onAddToPlaylist = { trackToAddToPlaylist = it },
                         onStartRadio = ::handleStartRadio,
@@ -572,6 +601,8 @@ private fun ShadowCloudRoot(
             state = playerState,
             client = app.soundCloudClient,
             isLiked = current.id in settings.localLikedIds,
+            isDownloaded = current.id in downloadedIds,
+            isDownloading = current.id in downloadingTrackIds,
             onDismiss = { showNowPlaying = false },
             onTogglePlay = { app.playerController.togglePlayPause() },
             onSeek = { app.playerController.seekTo(it) },
@@ -581,6 +612,7 @@ private fun ShadowCloudRoot(
             onCycleRepeat = { app.playerController.cycleRepeatMode() },
             onToggleLike = { handleToggleLike(current) },
             onAddToPlaylist = { trackToAddToPlaylist = it },
+            onDownloadTrack = ::handleDownloadTrack,
             onJumpToIndex = { app.playerController.jumpToIndex(it) },
             onMoveQueueItem = { from, to -> app.playerController.moveQueueItem(from, to) },
             onShuffleQueue = { app.playerController.shuffleQueue() },

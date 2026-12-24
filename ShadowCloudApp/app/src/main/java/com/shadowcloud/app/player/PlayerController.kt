@@ -14,6 +14,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.MoreExecutors
+import com.shadowcloud.app.data.OfflineTrackStore
 import com.shadowcloud.app.data.SettingsStore
 import com.shadowcloud.app.data.Track
 import com.shadowcloud.app.network.SoundCloudClient
@@ -51,7 +52,8 @@ data class PlayerUiState(
 class PlayerController(
     private val context: Context,
     private val client: SoundCloudClient,
-    private val settingsStore: SettingsStore
+    private val settingsStore: SettingsStore,
+    private val offlineTrackStore: OfflineTrackStore? = null
 ) {
     companion object {
         private const val TAG = "PlayerController"
@@ -65,6 +67,7 @@ class PlayerController(
     private var loadJob: Job? = null
     private var midTrackRetries: Int = 0
     private var lastKnownPositionMs: Long = 0L
+    private var unshuffledQueue: List<Track> = emptyList()
 
     private val _state = MutableStateFlow(PlayerUiState())
     val state: StateFlow<PlayerUiState> = _state.asStateFlow()
@@ -218,18 +221,7 @@ class PlayerController(
     }
 
     fun shuffleQueue() {
-        _state.update { st ->
-            if (st.queue.size <= 1) return@update st
-            val curIdx = st.currentIndex.takeIf { it in st.queue.indices }
-            if (curIdx != null) {
-                val current = st.queue[curIdx]
-                val rest = st.queue.toMutableList().also { it.removeAt(curIdx) }
-                rest.shuffle()
-                st.copy(queue = listOf(current) + rest, currentIndex = 0, shuffle = true)
-            } else {
-                st.copy(queue = st.queue.shuffled(), currentIndex = 0, shuffle = true)
-            }
-        }
+        toggleShuffle()
     }
 
     fun clearQueue() {
@@ -253,8 +245,8 @@ class PlayerController(
                 delay(400L * midTrackRetries)
             }
             try {
-                val settings = settingsStore.current()
-                val stream = client.resolveStream(track, preferHighQuality = settings.preferHighQuality)
+                // Play offline file directly with zero network usage if downloaded!
+                val localFile = offlineTrackStore?.getLocalFile(track.id)
                 val mc = mediaController ?: run {
                     _state.update { it.copy(error = "Плеер ещё инициализируется", isBuffering = false) }
                     return@launch
@@ -266,13 +258,25 @@ class PlayerController(
                     .setArtworkUri(track.highResArtwork()?.let(Uri::parse))
                     .build()
 
-                val itemBuilder = MediaItem.Builder()
-                    .setUri(stream.url)
-                    .setMediaId(track.id.toString())
-                    .setMediaMetadata(metadata)
-
-                if (stream.hls) {
-                    itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+                val itemBuilder: MediaItem.Builder
+                val fmtLabel: String
+                if (localFile != null) {
+                    itemBuilder = MediaItem.Builder()
+                        .setUri(Uri.fromFile(localFile))
+                        .setMediaId(track.id.toString())
+                        .setMediaMetadata(metadata)
+                    fmtLabel = "Офлайн • ${localFile.extension.uppercase()}"
+                } else {
+                    val settings = settingsStore.current()
+                    val stream = client.resolveStream(track, preferHighQuality = settings.preferHighQuality)
+                    itemBuilder = MediaItem.Builder()
+                        .setUri(stream.url)
+                        .setMediaId(track.id.toString())
+                        .setMediaMetadata(metadata)
+                    if (stream.hls) {
+                        itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+                    }
+                    fmtLabel = "${if (stream.hls) "HLS" else "MP3"} • ${stream.codec.name}"
                 }
 
                 if (resumePositionMs > 0L) {
@@ -283,7 +287,6 @@ class PlayerController(
                 mc.prepare()
                 mc.play()
 
-                val fmtLabel = "${if (stream.hls) "HLS" else "MP3"} • ${stream.codec.name}"
                 _state.update { it.copy(streamFormatLabel = fmtLabel, error = null) }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to resolve stream for ${track.title}: ${e.message}")
@@ -386,7 +389,31 @@ class PlayerController(
     }
 
     fun toggleShuffle() {
-        _state.update { it.copy(shuffle = !it.shuffle) }
+        _state.update { st ->
+            if (!st.shuffle) {
+                // Turn ON: snapshot original order and shuffle remaining tracks.
+                unshuffledQueue = st.queue
+                if (st.queue.size <= 1) {
+                    return@update st.copy(shuffle = true)
+                }
+                val curIdx = st.currentIndex.takeIf { it in st.queue.indices }
+                if (curIdx != null) {
+                    val current = st.queue[curIdx]
+                    val rest = st.queue.toMutableList().also { it.removeAt(curIdx) }
+                    rest.shuffle()
+                    st.copy(queue = listOf(current) + rest, currentIndex = 0, shuffle = true)
+                } else {
+                    st.copy(queue = st.queue.shuffled(), currentIndex = 0, shuffle = true)
+                }
+            } else {
+                // Turn OFF: restore original queue order while keeping current track playing.
+                val restored = if (unshuffledQueue.isNotEmpty()) unshuffledQueue else st.queue
+                val curId = st.currentTrack?.id
+                val newIdx = if (curId != null) restored.indexOfFirst { it.id == curId }.coerceAtLeast(0) else 0
+                unshuffledQueue = emptyList()
+                st.copy(queue = restored, currentIndex = newIdx, shuffle = false)
+            }
+        }
     }
 
     fun cycleRepeatMode() {

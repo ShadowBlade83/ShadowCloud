@@ -26,6 +26,8 @@ import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.DragHandle
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
@@ -89,6 +91,8 @@ fun NowPlayingSheet(
     state: PlayerUiState,
     client: SoundCloudClient,
     isLiked: Boolean,
+    isDownloaded: Boolean = false,
+    isDownloading: Boolean = false,
     onDismiss: () -> Unit,
     onTogglePlay: () -> Unit,
     onSeek: (Long) -> Unit,
@@ -98,6 +102,7 @@ fun NowPlayingSheet(
     onCycleRepeat: () -> Unit,
     onToggleLike: () -> Unit,
     onAddToPlaylist: (Track) -> Unit = {},
+    onDownloadTrack: (Track) -> Unit = {},
     onJumpToIndex: (Int) -> Unit,
     onMoveQueueItem: (Int, Int) -> Unit = { _, _ -> },
     onShuffleQueue: () -> Unit = {},
@@ -335,6 +340,20 @@ fun NowPlayingSheet(
                     IconButton(onClick = { onAddToPlaylist(track) }) {
                         Icon(Icons.Rounded.LibraryAdd, contentDescription = "Add to playlist")
                     }
+                    IconButton(
+                        enabled = !isDownloading,
+                        onClick = { onDownloadTrack(track) }
+                    ) {
+                        if (isDownloading) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(
+                                imageVector = if (isDownloaded) Icons.Rounded.DownloadDone else Icons.Rounded.Download,
+                                contentDescription = "Download",
+                                tint = if (isDownloaded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
                     IconButton(onClick = { showComments = true }) {
                         Icon(Icons.Rounded.ChatBubbleOutline, contentDescription = "Comments")
                     }
@@ -425,11 +444,11 @@ fun NowPlayingSheet(
                         )
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = onShuffleQueue, enabled = state.queue.size > 1) {
+                        IconButton(onClick = onToggleShuffle, enabled = state.queue.size > 1) {
                             Icon(
                                 Icons.Rounded.Shuffle,
-                                contentDescription = "Перемешать очередь",
-                                tint = if (state.queue.size > 1) MaterialTheme.colorScheme.primary
+                                contentDescription = if (state.shuffle) "Выключить перемешивание" else "Перемешать очередь",
+                                tint = if (state.shuffle) MaterialTheme.colorScheme.primary
                                        else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
