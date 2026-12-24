@@ -450,15 +450,31 @@ impl SoundCloudClient {
 
         let mut out: Vec<u8> = Vec::with_capacity(1024 * 1024);
         for seg_url in seg_urls {
-            let resp = http
-                .get(&seg_url)
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
-            if !resp.status().is_success() {
-                return Err(format!("HLS сегмент HTTP {}", resp.status().as_u16()));
+            let mut last_err = String::new();
+            let mut fetched = None;
+            for attempt in 0..4u32 {
+                match http.get(&seg_url).send().await {
+                    Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                        Ok(chunk) => {
+                            fetched = Some(chunk);
+                            break;
+                        }
+                        Err(e) => last_err = e.to_string(),
+                    },
+                    Ok(resp) => {
+                        let code = resp.status().as_u16();
+                        last_err = format!("HLS сегмент HTTP {code}");
+                        if code < 500 && code != 429 {
+                            break;
+                        }
+                    }
+                    Err(e) => last_err = e.to_string(),
+                }
+                if attempt < 3 {
+                    tokio::time::sleep(Duration::from_millis(300 * (1u64 << attempt))).await;
+                }
             }
-            let chunk = resp.bytes().await.map_err(|e| e.to_string())?;
+            let chunk = fetched.ok_or(last_err)?;
             out.extend_from_slice(&chunk);
         }
         if out.is_empty() {

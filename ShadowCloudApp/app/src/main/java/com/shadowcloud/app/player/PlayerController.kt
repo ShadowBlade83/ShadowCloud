@@ -63,6 +63,8 @@ class PlayerController(
     private var progressJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var loadJob: Job? = null
+    private var midTrackRetries: Int = 0
+    private var lastKnownPositionMs: Long = 0L
 
     private val _state = MutableStateFlow(PlayerUiState())
     val state: StateFlow<PlayerUiState> = _state.asStateFlow()
@@ -92,19 +94,47 @@ class PlayerController(
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
+            val st = _state.value
+            val pos = mediaController?.currentPosition?.takeIf { it > 0 } ?: lastKnownPositionMs
+            val dur = mediaController?.duration?.takeIf { it > 0 } ?: st.currentTrack?.durationMs ?: 0L
             _state.update {
                 it.copy(
                     isBuffering = playbackState == Player.STATE_BUFFERING,
-                    durationMs = mediaController?.duration?.takeIf { d -> d > 0 } ?: it.currentTrack?.durationMs ?: 0L
+                    durationMs = dur
                 )
             }
             if (playbackState == Player.STATE_ENDED) {
+                val track = st.currentTrack
+                // Guard against truncated HTTP streams / early EOF cutting off a track halfway!
+                if (track != null && dur > 20_000L && pos < dur - 8_000L && midTrackRetries < 3) {
+                    midTrackRetries += 1
+                    val resumeAt = pos.coerceAtLeast(0L)
+                    Log.w(TAG, "Early EOF at ${resumeAt}ms / ${dur}ms for ${track.title}; retrying ($midTrackRetries/3)")
+                    loadAndPlay(track, resumePositionMs = resumeAt, isRetry = true)
+                    return
+                }
                 onTrackEnded()
             }
         }
 
         override fun onPlayerError(error: PlaybackException) {
-            Log.e(TAG, "Playback error: ${error.message}")
+            Log.e(TAG, "Playback error: ${error.errorCodeName} ${error.message}")
+            val track = _state.value.currentTrack
+            val resumeAt = mediaController?.currentPosition?.takeIf { it > 0 } ?: lastKnownPositionMs
+            val isRecoverableIo = error.errorCode in setOf(
+                PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+                PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+                PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+                PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+                PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE,
+                PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW
+            )
+            if (track != null && isRecoverableIo && midTrackRetries < 3) {
+                midTrackRetries += 1
+                Log.w(TAG, "Recovering mid-track at ${resumeAt}ms ($midTrackRetries/3) after ${error.errorCodeName}")
+                loadAndPlay(track, resumePositionMs = resumeAt, isRetry = true)
+                return
+            }
             _state.update { it.copy(error = "Ошибка воспроизведения: ${error.errorCodeName}", isBuffering = false) }
         }
     }
@@ -116,6 +146,7 @@ class PlayerController(
                 val mc = mediaController
                 if (mc != null && _state.value.currentTrack != null) {
                     val pos = mc.currentPosition.coerceAtLeast(0L)
+                    if (pos > 0L) lastKnownPositionMs = pos
                     val dur = mc.duration.takeIf { it > 0 } ?: _state.value.currentTrack?.durationMs ?: 0L
                     _state.update { it.copy(positionMs = pos, durationMs = dur) }
                 }
@@ -211,9 +242,16 @@ class PlayerController(
     }
 
     @OptIn(UnstableApi::class)
-    private fun loadAndPlay(track: Track) {
+    private fun loadAndPlay(track: Track, resumePositionMs: Long = 0L, isRetry: Boolean = false) {
+        if (!isRetry) {
+            midTrackRetries = 0
+            lastKnownPositionMs = 0L
+        }
         loadJob?.cancel()
         loadJob = scope.launch {
+            if (isRetry) {
+                delay(400L * midTrackRetries)
+            }
             try {
                 val settings = settingsStore.current()
                 val stream = client.resolveStream(track, preferHighQuality = settings.preferHighQuality)
@@ -237,7 +275,11 @@ class PlayerController(
                     itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
                 }
 
-                mc.setMediaItem(itemBuilder.build())
+                if (resumePositionMs > 0L) {
+                    mc.setMediaItem(itemBuilder.build(), resumePositionMs)
+                } else {
+                    mc.setMediaItem(itemBuilder.build())
+                }
                 mc.prepare()
                 mc.play()
 
