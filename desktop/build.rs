@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rerun-if-env-changed=SHADOWCLOUD_VERSION");
     #[cfg(target_os = "windows")]
     {
         if std::path::Path::new("installer/ShadowCloud.ico").exists() {
