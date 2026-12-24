@@ -10,6 +10,7 @@ import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
@@ -31,7 +32,10 @@ class PlaybackService : MediaSessionService() {
         super.onCreate()
         val app = application as ShadowCloudApp
 
-        val dataSourceFactory = OkHttpDataSource.Factory(app.soundCloudClient.mediaHttpClient)
+        val okHttpFactory = OkHttpDataSource.Factory(app.soundCloudClient.mediaHttpClient)
+        // Wrap OkHttpDataSource in DefaultDataSource so file:// and content:// offline tracks
+        // play instantly via FileDataSource while http/https still routes through DPI bypass.
+        val dataSourceFactory = DefaultDataSource.Factory(this, okHttpFactory)
         val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy(6) {
             override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
                 val attempt = loadErrorInfo.errorCount.coerceIn(1, 6)

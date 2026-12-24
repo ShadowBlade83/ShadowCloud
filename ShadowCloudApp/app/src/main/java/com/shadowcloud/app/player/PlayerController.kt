@@ -261,8 +261,14 @@ class PlayerController(
                 val itemBuilder: MediaItem.Builder
                 val fmtLabel: String
                 if (localFile != null) {
+                    val mime = if (localFile.extension.equals("mp3", ignoreCase = true)) {
+                        MimeTypes.AUDIO_MPEG
+                    } else {
+                        MimeTypes.AUDIO_MP4
+                    }
                     itemBuilder = MediaItem.Builder()
                         .setUri(Uri.fromFile(localFile))
+                        .setMimeType(mime)
                         .setMediaId(track.id.toString())
                         .setMediaMetadata(metadata)
                     fmtLabel = "Офлайн • ${localFile.extension.uppercase()}"
