@@ -44,11 +44,15 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
-            echo "code=${{ inputs.version_code }}" >> "$GITHUB_OUTPUT"
+            if [ -n "${{ inputs.version_code }}" ] && [ "${{ inputs.version_code }}" != "0" ]; then
+              echo "code=${{ inputs.version_code }}" >> "$GITHUB_OUTPUT"
+            else
+              echo "code=$(($(date -u +%s) / 60))" >> "$GITHUB_OUTPUT"
+            fi
           else
             RAW="${GITHUB_REF_NAME#android-v}"
             echo "version=$RAW" >> "$GITHUB_OUTPUT"
-            echo "code=$((1000 + ${{ github.run_number }}))" >> "$GITHUB_OUTPUT"
+            echo "code=$(($(date -u +%s) / 60))" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Decode release keystore
