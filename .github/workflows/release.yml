@@ -59,7 +59,6 @@ jobs:
   desktop:
     name: Desktop (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -68,8 +67,6 @@ jobs:
             label: Windows (Portable + Installer)
           - os: ubuntu-latest
             label: Linux (Portable + .deb Installer)
-          - os: macos-latest
-            label: macOS (Portable + .dmg Installer)
     steps:
       - uses: actions/checkout@v4
 
@@ -140,54 +137,6 @@ jobs:
           EOF
           dpkg-deb --build "$PKG" staged/ShadowCloud-linux-x64.deb
           rm -rf "$PKG"
-
-      - name: Stage macOS Portable + Build .dmg Installer
-        if: matrix.os == 'macos-latest'
-        run: |
-          set -e
-          mkdir -p staged
-          cp desktop/target/release/shadowcloud staged/ShadowCloud-macos-arm64
-          VER="${GITHUB_REF_NAME#v}"
-          if [ -z "$VER" ] || [ "$VER" = "main" ]; then VER="1.3.0"; fi
-          APP="dmg_root/ShadowCloud.app"
-          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-          cp desktop/target/release/shadowcloud "$APP/Contents/MacOS/ShadowCloud"
-          chmod 755 "$APP/Contents/MacOS/ShadowCloud"
-          # Build proper .icns from ShadowCloud.png using built-in sips + iconutil
-          mkdir -p ShadowCloud.iconset
-          for sz in 16 32 64 128 256; do
-            sips -z $sz $sz desktop/installer/ShadowCloud.png --out "ShadowCloud.iconset/icon_${sz}x${sz}.png" > /dev/null
-          done
-          cp desktop/installer/ShadowCloud.png ShadowCloud.iconset/icon_128x128@2x.png
-          iconutil -c icns ShadowCloud.iconset -o "$APP/Contents/Resources/ShadowCloud.icns" || true
-          rm -rf ShadowCloud.iconset
-          cat > "$APP/Contents/Info.plist" <<EOF
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleName</key><string>ShadowCloud</string>
-            <key>CFBundleDisplayName</key><string>ShadowCloud</string>
-            <key>CFBundleIdentifier</key><string>com.shadowcloud.desktop</string>
-            <key>CFBundleExecutable</key><string>ShadowCloud</string>
-            <key>CFBundleIconFile</key><string>ShadowCloud</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>${VER}</string>
-            <key>CFBundleVersion</key><string>${VER}</string>
-            <key>NSHighResolutionCapable</key><true/>
-            <key>CFBundleURLTypes</key>
-            <array>
-              <dict>
-                <key>CFBundleURLName</key><string>com.shadowcloud.oauth</string>
-                <key>CFBundleURLSchemes</key><array><string>sc</string></array>
-              </dict>
-            </array>
-          </dict>
-          </plist>
-          EOF
-          ln -s /Applications dmg_root/Applications
-          hdiutil create -volname "ShadowCloud" -srcfolder dmg_root -ov -format UDZO staged/ShadowCloud-macos-arm64.dmg
-          rm -rf dmg_root
 
       - uses: actions/upload-artifact@v4
         with:
