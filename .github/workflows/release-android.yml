@@ -48,7 +48,7 @@ jobs:
           else
             RAW="${GITHUB_REF_NAME#android-v}"
             echo "version=$RAW" >> "$GITHUB_OUTPUT"
-            echo "code=${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+            echo "code=$((1000 + ${{ github.run_number }}))" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Decode release keystore
