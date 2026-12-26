@@ -1196,40 +1196,93 @@ class SoundCloudClient(
         }
     }
 
+    suspend fun fetchTrack(trackId: Long): Track? {
+        return try {
+            val text = apiCall("GET", "$API/tracks/$trackId")
+            parseTrack(JSONObject(text))
+        } catch (e: Exception) {
+            Log.w(TAG, "fetchTrack($trackId) failed: ${e.message}")
+            null
+        }
+    }
+
     /**
-     * Resolves a playable HLS AAC or MP3 URL for [track], matching soundiya's ranking.
+     * Fetches artwork bytes via the DPI-bypassing mediaHttpClient so HyperOS Dynamic Island,
+     * One UI Now Bar, and MediaStyle notifications always get fresh cover art reliably.
+     */
+    suspend fun fetchArtworkBytes(url: String?): ByteArray? = withContext(Dispatchers.IO) {
+        if (url.isNullOrBlank()) return@withContext null
+        try {
+            val req = Request.Builder().url(url).build()
+            mediaHttpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext null
+                val bytes = resp.body?.bytes() ?: return@withContext null
+                if (bytes.size in 128..(3 * 1024 * 1024)) bytes else null
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "fetchArtworkBytes failed for $url: ${e.message}")
+            null
+        }
+    }
+
+    /**
+     * Resolves a playable HLS AAC, Opus, or MP3 URL for [track].
+     * Automatically refreshes track metadata from `/tracks/{id}` if transcodings are empty,
+     * stale, or `track_authorization` expired.
      */
     suspend fun resolveStream(track: Track, preferHighQuality: Boolean = true): StreamInfo {
-        val ranked = track.transcodings
-            .mapNotNull { t -> t.rank(preferHighQuality)?.let { (score, codec) -> Triple(score, codec, t) } }
-            .sortedByDescending { it.first }
+        suspend fun tryResolve(candidate: Track): Pair<StreamInfo?, String> {
+            val ranked = candidate.transcodings
+                .mapNotNull { t -> t.rank(preferHighQuality)?.let { (score, codec) -> Triple(score, codec, t) } }
+                .sortedByDescending { it.first }
 
-        if (ranked.isEmpty()) {
-            throw IOException("Нет доступного аудиопотока для этого трека")
-        }
-
-        var lastError = ""
-        for ((_, codec, transcoding) in ranked) {
-            try {
-                val params = if (track.authorization.isNotBlank()) {
-                    listOf("track_authorization" to track.authorization)
+            if (ranked.isEmpty()) {
+                val hasOnlyDrm = candidate.transcodings.isNotEmpty() &&
+                    candidate.transcodings.all { it.protocol.contains("encrypted", ignoreCase = true) }
+                val msg = if (hasOnlyDrm) {
+                    "Трек защищён DRM (только по подписке Go+)"
                 } else {
-                    emptyList()
+                    "Нет доступного аудиопотока для этого трека"
                 }
-                val text = apiCall("GET", transcoding.url, params)
-                val url = JSONObject(text).optString("url", "")
-                if (url.isNotBlank()) {
-                    return StreamInfo(
-                        url = url,
-                        hls = transcoding.protocol == "hls",
-                        codec = codec
-                    )
-                }
-            } catch (e: Exception) {
-                lastError = e.message.orEmpty()
+                return null to msg
             }
+
+            var lastError = ""
+            for ((_, codec, transcoding) in ranked) {
+                try {
+                    val params = if (candidate.authorization.isNotBlank()) {
+                        listOf("track_authorization" to candidate.authorization)
+                    } else {
+                        emptyList()
+                    }
+                    val text = apiCall("GET", transcoding.url, params)
+                    val url = JSONObject(text).optString("url", "")
+                    if (url.isNotBlank()) {
+                        return StreamInfo(
+                            url = url,
+                            hls = transcoding.protocol == "hls",
+                            codec = codec
+                        ) to ""
+                    }
+                } catch (e: Exception) {
+                    lastError = e.message.orEmpty()
+                }
+            }
+            return null to lastError.ifEmpty { "Не удалось получить ссылку на поток" }
         }
-        throw IOException(lastError.ifEmpty { "Не удалось получить ссылку на поток" })
+
+        val (firstInfo, firstErr) = tryResolve(track)
+        if (firstInfo != null) return firstInfo
+
+        // Retry with freshly fetched track metadata (fixes expired track_authorization or stale cached stubs).
+        val fresh = if (track.id > 0L) fetchTrack(track.id) else null
+        if (fresh != null) {
+            val (secondInfo, secondErr) = tryResolve(fresh)
+            if (secondInfo != null) return secondInfo
+            throw IOException(secondErr.ifEmpty { firstErr })
+        }
+
+        throw IOException(firstErr)
     }
 
     /**

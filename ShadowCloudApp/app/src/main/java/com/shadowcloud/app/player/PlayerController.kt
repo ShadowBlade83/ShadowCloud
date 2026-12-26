@@ -65,6 +65,8 @@ class PlayerController(
     private var progressJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var loadJob: Job? = null
+    private var artworkJob: Job? = null
+    private var isLoadingTrack: Boolean = false
     private var midTrackRetries: Int = 0
     private var lastKnownPositionMs: Long = 0L
     private var unshuffledQueue: List<Track> = emptyList()
@@ -97,6 +99,10 @@ class PlayerController(
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
+            if (isLoadingTrack) {
+                _state.update { it.copy(isBuffering = true) }
+                return
+            }
             val st = _state.value
             val pos = mediaController?.currentPosition?.takeIf { it > 0 } ?: lastKnownPositionMs
             val dur = mediaController?.duration?.takeIf { it > 0 } ?: st.currentTrack?.durationMs ?: 0L
@@ -147,7 +153,7 @@ class PlayerController(
         progressJob = scope.launch {
             while (isActive) {
                 val mc = mediaController
-                if (mc != null && _state.value.currentTrack != null) {
+                if (mc != null && _state.value.currentTrack != null && !isLoadingTrack) {
                     val pos = mc.currentPosition.coerceAtLeast(0L)
                     if (pos > 0L) lastKnownPositionMs = pos
                     val dur = mc.duration.takeIf { it > 0 } ?: _state.value.currentTrack?.durationMs ?: 0L
@@ -239,7 +245,9 @@ class PlayerController(
             midTrackRetries = 0
             lastKnownPositionMs = 0L
         }
+        isLoadingTrack = true
         loadJob?.cancel()
+        artworkJob?.cancel()
         loadJob = scope.launch {
             if (isRetry) {
                 delay(400L * midTrackRetries)
@@ -248,13 +256,21 @@ class PlayerController(
                 // Play offline file directly with zero network usage if downloaded!
                 val localFile = offlineTrackStore?.getLocalFile(track.id)
                 val mc = mediaController ?: run {
+                    isLoadingTrack = false
                     _state.update { it.copy(error = "Плеер ещё инициализируется", isBuffering = false) }
                     return@launch
                 }
 
-                val metadata = MediaMetadata.Builder()
+                // Immediately stop the previous track so old position / EOF events can never leak.
+                if (!isRetry) {
+                    mc.stop()
+                }
+
+                val baseMetadata = MediaMetadata.Builder()
                     .setTitle(track.title)
+                    .setDisplayTitle(track.title)
                     .setArtist(track.artist)
+                    .setAlbumTitle(track.genre.ifBlank { "SoundCloud" })
                     .setArtworkUri(track.highResArtwork()?.let(Uri::parse))
                     .build()
 
@@ -270,7 +286,7 @@ class PlayerController(
                         .setUri(Uri.fromFile(localFile))
                         .setMimeType(mime)
                         .setMediaId(track.id.toString())
-                        .setMediaMetadata(metadata)
+                        .setMediaMetadata(baseMetadata)
                     fmtLabel = "Офлайн • ${localFile.extension.uppercase()}"
                 } else {
                     val settings = settingsStore.current()
@@ -278,23 +294,53 @@ class PlayerController(
                     itemBuilder = MediaItem.Builder()
                         .setUri(stream.url)
                         .setMediaId(track.id.toString())
-                        .setMediaMetadata(metadata)
+                        .setMediaMetadata(baseMetadata)
                     if (stream.hls) {
                         itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
                     }
                     fmtLabel = "${if (stream.hls) "HLS" else "MP3"} • ${stream.codec.name}"
                 }
 
-                if (resumePositionMs > 0L) {
-                    mc.setMediaItem(itemBuilder.build(), resumePositionMs)
+                val mediaItem = itemBuilder.build()
+                val startPos = resumePositionMs.coerceAtLeast(0L)
+                if (startPos > 0L) {
+                    mc.setMediaItem(mediaItem, startPos)
                 } else {
-                    mc.setMediaItem(itemBuilder.build())
+                    mc.setMediaItem(mediaItem, 0L)
                 }
                 mc.prepare()
                 mc.play()
+                isLoadingTrack = false
 
                 _state.update { it.copy(streamFormatLabel = fmtLabel, error = null) }
+
+                // Fetch artwork bytes through DPI bypass proxy and push updated MediaMetadata
+                // so HyperOS Dynamic Island / One UI Now Bar always display the NEW cover immediately.
+                val artUrl = track.mediumArtwork() ?: track.highResArtwork()
+                if (!artUrl.isNullOrBlank()) {
+                    artworkJob = scope.launch {
+                        val bytes = client.fetchArtworkBytes(artUrl) ?: return@launch
+                        if (_state.value.currentTrack?.id != track.id) return@launch
+                        val currentItem = mc.currentMediaItem ?: return@launch
+                        if (currentItem.mediaId != track.id.toString()) return@launch
+                        val updatedMeta = currentItem.mediaMetadata.buildUpon()
+                            .setTitle(track.title)
+                            .setDisplayTitle(track.title)
+                            .setArtist(track.artist)
+                            .setAlbumTitle(track.genre.ifBlank { "SoundCloud" })
+                            .setArtworkData(bytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                            .build()
+                        val updatedItem = currentItem.buildUpon()
+                            .setMediaMetadata(updatedMeta)
+                            .build()
+                        try {
+                            mc.replaceMediaItem(mc.currentMediaItemIndex, updatedItem)
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
             } catch (e: Exception) {
+                isLoadingTrack = false
                 Log.e(TAG, "Failed to resolve stream for ${track.title}: ${e.message}")
                 _state.update {
                     it.copy(
@@ -318,9 +364,11 @@ class PlayerController(
     }
 
     fun seekTo(positionMs: Long) {
+        val target = positionMs.coerceAtLeast(0L)
         val mc = mediaController ?: return
-        mc.seekTo(positionMs.coerceAtLeast(0L))
-        _state.update { it.copy(positionMs = positionMs.coerceAtLeast(0L)) }
+        lastKnownPositionMs = target
+        mc.seekTo(target)
+        _state.update { it.copy(positionMs = target) }
     }
 
     fun skipNext() {
@@ -367,12 +415,28 @@ class PlayerController(
 
     fun skipPrevious() {
         val st = _state.value
-        if (st.positionMs > 4_000L) {
+        val mc = mediaController
+        val livePos = mc?.currentPosition?.coerceAtLeast(0L) ?: st.positionMs
+        if (st.queue.isEmpty()) {
             seekTo(0L)
             return
         }
-        if (st.queue.isEmpty()) return
-        val prevIndex = if (st.currentIndex > 0) st.currentIndex - 1 else if (st.repeatMode == RepeatMode.ALL) st.queue.lastIndex else 0
+        val prevIndex = if (st.currentIndex > 0) {
+            st.currentIndex - 1
+        } else if (st.repeatMode == RepeatMode.ALL) {
+            st.queue.lastIndex
+        } else {
+            0
+        }
+        // If >4s into track OR pressing Prev on the very first track (repeat OFF),
+        // restart cleanly from 0:00 without tearing down or reloading the stream.
+        if (livePos > 4_000L || prevIndex == st.currentIndex) {
+            lastKnownPositionMs = 0L
+            midTrackRetries = 0
+            seekTo(0L)
+            mc?.play()
+            return
+        }
         jumpToIndex(prevIndex)
     }
 

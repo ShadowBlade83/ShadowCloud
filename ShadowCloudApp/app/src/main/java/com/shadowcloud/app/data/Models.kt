@@ -16,14 +16,20 @@ data class Transcoding(
      * Higher rank is better. Ported directly from soundiya's `Transcoding::rank()`.
      */
     fun rank(preferHighQuality: Boolean = true): Pair<Int, StreamCodec>? {
-        val hls = protocol == "hls"
+        val proto = protocol.lowercase()
+        val mime = mimeType.lowercase()
+        // Never attempt DRM-encrypted streams (Go+ only).
+        if (proto.contains("encrypted") || mime.contains("encrypted")) return null
+        val hls = proto == "hls"
         return when {
-            hls && mimeType.startsWith("audio/mp4") && preset.startsWith("aac_") -> {
+            hls && mime.startsWith("audio/mp4") && preset.startsWith("aac_") -> {
                 val kbps = preset.removePrefix("aac_").trimEnd('k').toIntOrNull() ?: 0
                 val score = if (preferHighQuality) 1000 + kbps else 1000 - kbps
                 score to StreamCodec.AAC
             }
-            isMp3() && protocol == "progressive" -> 500 to StreamCodec.MP3
+            hls && mime.startsWith("audio/mp4") -> 950 to StreamCodec.AAC
+            hls && (mime.contains("opus") || mime.startsWith("audio/ogg")) -> 600 to StreamCodec.OPUS
+            isMp3() && proto == "progressive" -> 500 to StreamCodec.MP3
             isMp3() && hls -> 400 to StreamCodec.MP3
             else -> null
         }
@@ -31,7 +37,7 @@ data class Transcoding(
 }
 
 @Serializable
-enum class StreamCodec { AAC, MP3 }
+enum class StreamCodec { AAC, MP3, OPUS }
 
 @Serializable
 data class Track(
