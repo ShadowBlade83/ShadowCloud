@@ -73,6 +73,8 @@ class PlayerController(
     private var isLoadingTrack: Boolean = false
     private var midTrackRetries: Int = 0
     private var lastKnownPositionMs: Long = 0L
+    private var lastMediaItem: MediaItem? = null
+    private var lastMediaTrackId: Long = -1L
     private var unshuffledQueue: List<Track> = emptyList()
 
     private val _state = MutableStateFlow(PlayerUiState())
@@ -374,6 +376,8 @@ class PlayerController(
                 }
 
                 val mediaItem = itemBuilder.build()
+                lastMediaItem = mediaItem
+                lastMediaTrackId = track.id
                 val startPos = resumePositionMs.coerceAtLeast(0L)
                 lastKnownPositionMs = startPos
 
@@ -415,23 +419,34 @@ class PlayerController(
 
     fun restartCurrentTrack() {
         val cur = _state.value.currentTrack ?: return
+        val p = activePlayer()
+        val cached = lastMediaItem?.takeIf { lastMediaTrackId == cur.id }
         lastKnownPositionMs = 0L
         midTrackRetries = 0
-        loadAndPlay(cur, resumePositionMs = 0L)
+        if (p != null && cached != null) {
+            // Completely reset the ExoPlayer period/MediaCodec/AudioTrack to frame 0
+            // using the already-resolved MediaItem (0 network calls, no stop() so Dynamic
+            // Island never disappears, and impossible for the old tail buffer to play!).
+            Log.i(TAG, "restartCurrentTrack via cached setMediaItem for ${cur.title}")
+            isLoadingTrack = true
+            p.setMediaItem(cached)
+            p.prepare()
+            p.play()
+            isLoadingTrack = false
+            _state.update { it.copy(positionMs = 0L, isBuffering = true, error = null) }
+        } else {
+            Log.i(TAG, "restartCurrentTrack via loadAndPlay for ${cur.title}")
+            loadAndPlay(cur, resumePositionMs = 0L)
+        }
     }
 
     fun seekTo(positionMs: Long) {
         val target = positionMs.coerceAtLeast(0L)
-        val p = activePlayer() ?: return
-        val currentTrack = _state.value.currentTrack
-        // If stream is non-seekable or already ended/idle when restarting to 0, reload cleanly.
-        if (target == 0L && currentTrack != null &&
-            (!p.isCurrentMediaItemSeekable || p.playbackState == Player.STATE_ENDED || p.playbackState == Player.STATE_IDLE)
-        ) {
-            Log.i(TAG, "seekTo(0) on unseekable/ended player -> reloading ${currentTrack.title}")
-            loadAndPlay(currentTrack, resumePositionMs = 0L)
+        if (target == 0L) {
+            restartCurrentTrack()
             return
         }
+        val p = activePlayer() ?: return
         lastKnownPositionMs = target
         p.seekTo(p.currentMediaItemIndex.coerceAtLeast(0), target)
         _state.update { it.copy(positionMs = target) }
@@ -497,17 +512,8 @@ class PlayerController(
         // Matches official SoundCloud DefaultPlaySessionController.q = 3000ms:
         // restart cleanly from 0:00 if >=3s into track OR already on the first track (repeat OFF).
         if (livePos >= 3_000L || prevIndex == st.currentIndex) {
-            Log.i(TAG, "skipPrevious -> restart track at 0:00 (livePos=$livePos, prevIndex=$prevIndex, curIdx=${st.currentIndex}, seekable=${p?.isCurrentMediaItemSeekable})")
-            lastKnownPositionMs = 0L
-            midTrackRetries = 0
-            val cur = st.currentTrack
-            if (p != null && p.isCurrentMediaItemSeekable && p.playbackState != Player.STATE_IDLE && p.playbackState != Player.STATE_ENDED) {
-                p.seekTo(p.currentMediaItemIndex.coerceAtLeast(0), 0L)
-                p.play()
-                _state.update { it.copy(positionMs = 0L) }
-            } else if (cur != null) {
-                loadAndPlay(cur, resumePositionMs = 0L)
-            }
+            Log.i(TAG, "skipPrevious -> restartCurrentTrack (livePos=$livePos, prevIndex=$prevIndex, curIdx=${st.currentIndex}, seekable=${p?.isCurrentMediaItemSeekable})")
+            restartCurrentTrack()
             return
         }
         jumpToIndex(prevIndex)

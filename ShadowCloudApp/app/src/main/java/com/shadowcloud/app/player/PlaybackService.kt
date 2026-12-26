@@ -29,6 +29,7 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.mp4.FragmentedMp4Extractor
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.google.common.util.concurrent.ListenableFuture
@@ -68,11 +69,10 @@ class PlaybackService : MediaSessionService() {
             }
         }
 
-        // Enable constant-bitrate MP3 seeking so seekTo(0) always works accurately even on
-        // MP3 files without a Xing/VBRI header (matches official SoundCloud seeking behavior).
+        // Enable CBR MP3 seeking safely and ignore problematic fMP4 edit lists on .m4s/.m4a chunks.
         val extractorsFactory = DefaultExtractorsFactory()
             .setConstantBitrateSeekingEnabled(true)
-            .setConstantBitrateSeekingAlwaysEnabled(true)
+            .setFragmentedMp4ExtractorFlags(FragmentedMp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
 
         val progressiveFactory = ProgressiveMediaSource.Factory(dataSourceFactory, extractorsFactory)
             .setLoadErrorHandlingPolicy(loadErrorPolicy)
@@ -249,8 +249,8 @@ class PlaybackService : MediaSessionService() {
 
             override fun seekTo(positionMs: Long) {
                 val safe = positionMs.coerceAtLeast(0L)
-                Log.i(TAG, "sessionPlayer.seekTo($safe) from pos=${player.currentPosition} seekable=${player.isCurrentMediaItemSeekable}")
-                if (safe == 0L && (!player.isCurrentMediaItemSeekable || player.playbackState == Player.STATE_ENDED || player.playbackState == Player.STATE_IDLE)) {
+                Log.i(TAG, "sessionPlayer.seekTo($safe) from pos=${player.currentPosition} dur=${player.duration} seekable=${player.isCurrentMediaItemSeekable}")
+                if (safe == 0L) {
                     app.playerController.restartCurrentTrack()
                 } else {
                     player.seekTo(player.currentMediaItemIndex.coerceAtLeast(0), safe)
@@ -259,8 +259,8 @@ class PlaybackService : MediaSessionService() {
 
             override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
                 val safe = positionMs.coerceAtLeast(0L)
-                Log.i(TAG, "sessionPlayer.seekTo(idx=$mediaItemIndex, pos=$safe) from pos=${player.currentPosition} seekable=${player.isCurrentMediaItemSeekable}")
-                if (safe == 0L && (!player.isCurrentMediaItemSeekable || player.playbackState == Player.STATE_ENDED || player.playbackState == Player.STATE_IDLE)) {
+                Log.i(TAG, "sessionPlayer.seekTo(idx=$mediaItemIndex, pos=$safe) from pos=${player.currentPosition} dur=${player.duration} seekable=${player.isCurrentMediaItemSeekable}")
+                if (safe == 0L) {
                     app.playerController.restartCurrentTrack()
                 } else {
                     player.seekTo(mediaItemIndex.coerceAtLeast(0), safe)
