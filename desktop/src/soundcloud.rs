@@ -391,6 +391,181 @@ impl SoundCloudClient {
         })
     }
 
+    /// Streams audio chunks progressively into `buf` (just like ExoPlayer on Android).
+    /// Calls `on_ready(is_mp4)` as soon as the initial chunk / first HLS segment arrives
+    /// so playback starts immediately while the rest of the track downloads in background.
+    pub async fn stream_track_audio<F>(
+        &self,
+        track: &Track,
+        buf: std::sync::Arc<crate::player::StreamBuffer>,
+        mut on_ready: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(bool),
+    {
+        let (url, is_hls) = self.stream_url(track).await?;
+        let http = self.build_http(90)?;
+
+        if !is_hls && !url.contains(".m3u8") {
+            let mut resp = http
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?
+                .error_for_status()
+                .map_err(|e| format!("HTTP {}", e.status().map(|s| s.as_u16()).unwrap_or(0)))?;
+            if let Some(len) = resp.content_length() {
+                buf.set_total_len(len);
+            }
+            let mut started = false;
+            loop {
+                if buf.is_cancelled() {
+                    return Ok(());
+                }
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        buf.push(&chunk);
+                        if !started && buf.len() >= 48 * 1024 {
+                            let hdr = buf.first_bytes(12);
+                            let is_mp4 = hdr.len() >= 12 && &hdr[4..8] == b"ftyp";
+                            on_ready(is_mp4);
+                            started = true;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        if !started {
+                            let msg = e.to_string();
+                            buf.fail(msg.clone());
+                            return Err(msg);
+                        }
+                        break;
+                    }
+                }
+            }
+            if !started && buf.len() > 0 {
+                let hdr = buf.first_bytes(12);
+                let is_mp4 = hdr.len() >= 12 && &hdr[4..8] == b"ftyp";
+                on_ready(is_mp4);
+            }
+            buf.finish();
+            return Ok(());
+        }
+
+        // Progressive HLS segment streaming: fetch init map + first segment, start playback,
+        // then stream remaining segments in background with retry backoff.
+        let m3u8 = http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .error_for_status()
+            .map_err(|e| e.to_string())?
+            .text()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let base_dir = url.rfind('/').map(|i| &url[..=i]).unwrap_or(&url);
+        let resolve_seg = |seg: &str| -> String {
+            if seg.starts_with("http://") || seg.starts_with("https://") {
+                seg.to_owned()
+            } else {
+                format!("{base_dir}{seg}")
+            }
+        };
+
+        let mut init_seg: Option<String> = None;
+        let mut seg_urls: Vec<String> = Vec::new();
+        for line in m3u8.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("#EXT-X-MAP:") {
+                if let Some(u_start) = rest.find("URI=\"") {
+                    let after = &rest[u_start + 5..];
+                    if let Some(u_end) = after.find('"') {
+                        init_seg = Some(resolve_seg(&after[..u_end]));
+                    }
+                }
+                continue;
+            }
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            seg_urls.push(resolve_seg(trimmed));
+        }
+
+        if seg_urls.is_empty() {
+            let msg = "HLS плейлист пуст".to_owned();
+            buf.fail(msg.clone());
+            return Err(msg);
+        }
+
+        let mut all_urls: Vec<String> = Vec::with_capacity(seg_urls.len() + 1);
+        let has_init = init_seg.is_some();
+        if let Some(init) = init_seg {
+            all_urls.push(init);
+        }
+        all_urls.extend(seg_urls);
+
+        let ready_after = if has_init { 2 } else { 1 };
+        let mut started = false;
+        for (idx, seg_url) in all_urls.into_iter().enumerate() {
+            if buf.is_cancelled() {
+                return Ok(());
+            }
+            let mut last_err = String::new();
+            let mut fetched = None;
+            for attempt in 0..4u32 {
+                if buf.is_cancelled() {
+                    return Ok(());
+                }
+                match http.get(&seg_url).send().await {
+                    Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                        Ok(chunk) => {
+                            fetched = Some(chunk);
+                            break;
+                        }
+                        Err(e) => last_err = e.to_string(),
+                    },
+                    Ok(resp) => {
+                        let code = resp.status().as_u16();
+                        last_err = format!("HLS сегмент HTTP {code}");
+                        if code < 500 && code != 429 {
+                            break;
+                        }
+                    }
+                    Err(e) => last_err = e.to_string(),
+                }
+                if attempt < 3 {
+                    tokio::time::sleep(Duration::from_millis(300 * (1u64 << attempt))).await;
+                }
+            }
+            let Some(chunk) = fetched else {
+                if !started {
+                    buf.fail(last_err.clone());
+                    return Err(last_err);
+                }
+                break;
+            };
+            buf.push(&chunk);
+            if !started && idx + 1 >= ready_after {
+                let hdr = buf.first_bytes(12);
+                let is_mp4 = has_init || (hdr.len() >= 12 && &hdr[4..8] == b"ftyp");
+                on_ready(is_mp4);
+                started = true;
+            }
+        }
+        if !started && buf.len() > 0 {
+            let hdr = buf.first_bytes(12);
+            let is_mp4 = has_init || (hdr.len() >= 12 && &hdr[4..8] == b"ftyp");
+            on_ready(is_mp4);
+        }
+        buf.finish();
+        Ok(())
+    }
+
     /// Downloads complete playable audio bytes for a track, transparently
     /// fetching & concatenating HLS (`.m3u8`) segments when progressive MP3 is unavailable.
     pub async fn download_track_audio(&self, track: &Track) -> Result<Vec<u8>, String> {

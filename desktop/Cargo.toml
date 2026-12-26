@@ -1,6 +1,6 @@
 [package]
 name = "shadowcloud"
-version = "1.3.5"
+version = "1.3.8"
 edition = "2021"
 license = "MIT"
 description = "ShadowCloud — Material Design 3 SoundCloud client with built-in DPI bypass (soundiya strategies)"

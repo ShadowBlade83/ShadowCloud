@@ -64,11 +64,15 @@ struct SharedData {
     unshuffled_queue: Vec<Track>,
     queue_idx: usize,
     pending_audio: Option<(Track, Vec<u8>)>,
+    pending_stream: Option<(Track, Arc<player::StreamBuffer>, bool)>,
+    active_stream: Option<Arc<player::StreamBuffer>>,
     shuffle: bool,
     auth_result: Option<(String, Option<String>, u64, String)>,
     update_available: Option<updater::UpdateInfo>,
     update_status: String,
     update_busy: bool,
+    update_downloaded: u64,
+    update_total: u64,
     should_exit_for_update: bool,
     incoming_auth_uri: Option<String>,
     download_done: Option<(Track, String, String)>,
@@ -278,8 +282,14 @@ impl ShadowCloudDesktop {
 
     fn play_track(&self, track: Track, queue: Vec<Track>) {
         let idx = queue.iter().position(|t| t.id == track.id).unwrap_or(0);
+        // Cancel any previous in-flight HTTP/HLS stream immediately.
         {
             let mut s = self.shared.lock().unwrap();
+            if let Some(prev_buf) = s.active_stream.take() {
+                prev_buf.cancel();
+            }
+            s.pending_stream = None;
+            s.pending_audio = None;
             s.queue = queue;
             s.queue_idx = idx;
             s.playing_track = Some(track.clone());
@@ -303,15 +313,29 @@ impl ShadowCloudDesktop {
             }
         }
 
+        let buf = Arc::new(player::StreamBuffer::new());
+        {
+            self.shared.lock().unwrap().active_stream = Some(buf.clone());
+        }
         let c = self.client();
         let sh = self.shared.clone();
         self.rt.spawn(async move {
-            match c.download_track_audio(&track).await {
-                Ok(bytes) => {
-                    let mut s = sh.lock().unwrap();
-                    s.pending_audio = Some((track, bytes));
+            let track_cb = track.clone();
+            let buf_cb = buf.clone();
+            let sh_cb = sh.clone();
+            let res = c
+                .stream_track_audio(&track, buf.clone(), move |is_mp4| {
+                    if buf_cb.is_cancelled() {
+                        return;
+                    }
+                    let mut s = sh_cb.lock().unwrap();
+                    s.pending_stream = Some((track_cb.clone(), buf_cb.clone(), is_mp4));
+                })
+                .await;
+            if let Err(e) = res {
+                if !buf.is_cancelled() {
+                    sh.lock().unwrap().status = format!("Ошибка аудио: {e}");
                 }
-                Err(e) => sh.lock().unwrap().status = format!("Ошибка аудио: {e}"),
             }
         });
     }
@@ -528,13 +552,36 @@ impl ShadowCloudDesktop {
         {
             let mut s = sh.lock().unwrap();
             s.update_busy = true;
+            s.update_downloaded = 0;
+            s.update_total = 0;
             s.update_status = format!("Скачиваю {}...", info.asset_name);
         }
+        let sh_prog = sh.clone();
+        let asset_name = info.asset_name.clone();
         self.rt.spawn(async move {
-            match updater::download_and_launch_update(&info).await {
+            let res = updater::download_and_launch_update(&info, move |done, total| {
+                let mut s = sh_prog.lock().unwrap();
+                s.update_downloaded = done;
+                s.update_total = total;
+                let done_mb = done as f64 / (1024.0 * 1024.0);
+                if total > 0 {
+                    let total_mb = total as f64 / (1024.0 * 1024.0);
+                    let pct = (done as f64 / total as f64 * 100.0).clamp(0.0, 100.0);
+                    s.update_status = format!(
+                        "Скачиваю {asset_name}: {done_mb:.1} / {total_mb:.1} МБ ({pct:.0}%)"
+                    );
+                } else {
+                    s.update_status = format!("Скачиваю {asset_name}: {done_mb:.1} МБ");
+                }
+            })
+            .await;
+            match res {
                 Ok(_) => {
                     let mut s = sh.lock().unwrap();
                     s.update_busy = false;
+                    if s.update_total > 0 {
+                        s.update_downloaded = s.update_total;
+                    }
                     s.update_status = "Обновление запущено — перезапуск...".into();
                     s.should_exit_for_update = true;
                 }
@@ -728,8 +775,11 @@ impl eframe::App for ShadowCloudDesktop {
             self.load_stream();
         }
 
-        let pending = { self.shared.lock().unwrap().pending_audio.take() };
-        if let Some((track, bytes)) = pending {
+        let (pending_audio, pending_stream, upd_busy_now) = {
+            let mut s = self.shared.lock().unwrap();
+            (s.pending_audio.take(), s.pending_stream.take(), s.update_busy)
+        };
+        if let Some((track, bytes)) = pending_audio {
             match self.player.play_bytes(bytes) {
                 Ok(()) => {
                     self.shared.lock().unwrap().status =
@@ -739,6 +789,20 @@ impl eframe::App for ShadowCloudDesktop {
                     self.shared.lock().unwrap().status = e;
                 }
             }
+        }
+        if let Some((track, buf, is_mp4)) = pending_stream {
+            match self.player.play_stream(buf, is_mp4) {
+                Ok(()) => {
+                    self.shared.lock().unwrap().status =
+                        format!("Играет: {} — {}", track.artist, track.title);
+                }
+                Err(e) => {
+                    self.shared.lock().unwrap().status = e;
+                }
+            }
+        }
+        if upd_busy_now {
+            ctx.request_repaint_after(Duration::from_millis(80));
         }
 
         // Auto-advance ONCE when current track finishes (never spam on every frame)
@@ -1157,9 +1221,14 @@ impl eframe::App for ShadowCloudDesktop {
             .frame(egui::Frame::none().fill(BG).inner_margin(Margin::symmetric(24.0, 20.0)))
             .show(ctx, |ui| {
                 // Sleek update banner if a newer GitHub Release exists
-                let (upd_opt, upd_busy) = {
+                let (upd_opt, upd_busy, upd_done, upd_total) = {
                     let s = self.shared.lock().unwrap();
-                    (s.update_available.clone(), s.update_busy)
+                    (
+                        s.update_available.clone(),
+                        s.update_busy,
+                        s.update_downloaded,
+                        s.update_total,
+                    )
                 };
                 if let Some(upd) = upd_opt {
                     egui::Frame::none()
@@ -1169,8 +1238,26 @@ impl eframe::App for ShadowCloudDesktop {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
+                                let title_txt = if upd_busy && upd_total > 0 {
+                                    let pct = (upd_done as f64 / upd_total as f64 * 100.0).clamp(0.0, 100.0);
+                                    format!(
+                                        "Обновление v{} — {:.1} / {:.1} МБ ({:.0}%)",
+                                        upd.version,
+                                        upd_done as f64 / (1024.0 * 1024.0),
+                                        upd_total as f64 / (1024.0 * 1024.0),
+                                        pct
+                                    )
+                                } else if upd_busy {
+                                    format!(
+                                        "Обновление v{} — {:.1} МБ...",
+                                        upd.version,
+                                        upd_done as f64 / (1024.0 * 1024.0)
+                                    )
+                                } else {
+                                    format!("Доступно обновление v{}", upd.version)
+                                };
                                 ui.label(
-                                    RichText::new(format!("Доступно обновление v{}", upd.version))
+                                    RichText::new(title_txt)
                                         .font(bold_font(13.5))
                                         .color(ON_PRIMARY_CONTAINER),
                                 );
@@ -1189,6 +1276,22 @@ impl eframe::App for ShadowCloudDesktop {
                                     }
                                 });
                             });
+                            if upd_busy {
+                                ui.add_space(6.0);
+                                let frac = if upd_total > 0 {
+                                    (upd_done as f32 / upd_total as f32).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let mut bar = egui::ProgressBar::new(frac)
+                                    .desired_height(6.0)
+                                    .rounding(Rounding::same(3.0))
+                                    .fill(PRIMARY);
+                                if upd_total == 0 {
+                                    bar = bar.animate(true);
+                                }
+                                ui.add(bar);
+                            }
                         });
                     ui.add_space(10.0);
                 }
@@ -2077,13 +2180,37 @@ impl ShadowCloudDesktop {
                     .color(PRIMARY),
                 );
                 ui.add_space(6.0);
-                let (upd_opt, upd_status, upd_busy) = {
+                let (upd_opt, upd_status, upd_busy, upd_done, upd_total) = {
                     let s = self.shared.lock().unwrap();
-                    (s.update_available.clone(), s.update_status.clone(), s.update_busy)
+                    (
+                        s.update_available.clone(),
+                        s.update_status.clone(),
+                        s.update_busy,
+                        s.update_downloaded,
+                        s.update_total,
+                    )
                 };
                 if !upd_status.is_empty() {
                     ui.label(RichText::new(&upd_status).color(ON_SURFACE_VARIANT).size(13.0));
                     ui.add_space(8.0);
+                }
+                if upd_busy {
+                    let frac = if upd_total > 0 {
+                        (upd_done as f32 / upd_total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let mut bar = egui::ProgressBar::new(frac)
+                        .desired_height(8.0)
+                        .rounding(Rounding::same(4.0))
+                        .fill(PRIMARY);
+                    if upd_total > 0 {
+                        bar = bar.text(format!("{:.0}%", frac * 100.0));
+                    } else {
+                        bar = bar.animate(true);
+                    }
+                    ui.add(bar);
+                    ui.add_space(10.0);
                 }
                 ui.horizontal(|ui| {
                     if ui

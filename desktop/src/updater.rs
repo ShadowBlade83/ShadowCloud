@@ -123,14 +123,17 @@ pub async fn check_for_update() -> Result<Option<UpdateInfo>, String> {
     }))
 }
 
-pub async fn download_and_launch_update(info: &UpdateInfo) -> Result<PathBuf, String> {
+pub async fn download_and_launch_update<F>(info: &UpdateInfo, mut on_progress: F) -> Result<PathBuf, String>
+where
+    F: FnMut(u64, u64),
+{
     let http = reqwest::Client::builder()
         .user_agent("ShadowCloud-Updater/1.0")
         .timeout(Duration::from_secs(180))
         .build()
         .map_err(|e| e.to_string())?;
 
-    let resp = http
+    let mut resp = http
         .get(&info.download_url)
         .send()
         .await
@@ -138,7 +141,13 @@ pub async fn download_and_launch_update(info: &UpdateInfo) -> Result<PathBuf, St
     if !resp.status().is_success() {
         return Err(format!("Download HTTP {}", resp.status().as_u16()));
     }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    let total = resp.content_length().unwrap_or(0);
+    on_progress(0, total);
+    let mut bytes: Vec<u8> = Vec::with_capacity(if total > 0 { total as usize } else { 8 * 1024 * 1024 });
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        bytes.extend_from_slice(&chunk);
+        on_progress(bytes.len() as u64, total);
+    }
     if bytes.len() < 100_000 {
         return Err("Скачанный файл повреждён или слишком мал".into());
     }
