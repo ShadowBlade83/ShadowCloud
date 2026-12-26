@@ -1206,21 +1206,46 @@ class SoundCloudClient(
         }
     }
 
+    private val artworkMemCache = object : android.util.LruCache<String, ByteArray>(32) {}
+
     /**
-     * Fetches artwork bytes via the DPI-bypassing mediaHttpClient so HyperOS Dynamic Island,
-     * One UI Now Bar, and MediaStyle notifications always get fresh cover art reliably.
+     * Fetches, downsamples (<= 512px JPEG), and caches artwork bytes via the DPI-bypassing
+     * imageHttpClient so HyperOS Dynamic Island, One UI Now Bar, and MediaStyle notifications
+     * always get fresh cover art quickly without exceeding Binder TransactionTooLarge limits.
      */
     suspend fun fetchArtworkBytes(url: String?): ByteArray? = withContext(Dispatchers.IO) {
         if (url.isNullOrBlank()) return@withContext null
+        val safeUrl = url.replace("http://", "https://")
+        artworkMemCache.get(safeUrl)?.let { return@withContext it }
         try {
-            val req = Request.Builder().url(url).build()
-            mediaHttpClient.newCall(req).execute().use { resp ->
+            val req = Request.Builder().url(safeUrl).build()
+            imageHttpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@withContext null
-                val bytes = resp.body?.bytes() ?: return@withContext null
-                if (bytes.size in 128..(3 * 1024 * 1024)) bytes else null
+                val raw = resp.body?.bytes() ?: return@withContext null
+                if (raw.size < 128 || raw.size > 4 * 1024 * 1024) return@withContext null
+                val compact = try {
+                    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
+                    var sample = 1
+                    while (bounds.outWidth / sample > 512 || bounds.outHeight / sample > 512) {
+                        sample *= 2
+                    }
+                    val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+                    val bmp = android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size, opts)
+                    if (bmp != null) {
+                        val out = java.io.ByteArrayOutputStream()
+                        bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, out)
+                        bmp.recycle()
+                        out.toByteArray()
+                    } else raw
+                } catch (_: Exception) {
+                    raw
+                }
+                artworkMemCache.put(safeUrl, compact)
+                compact
             }
         } catch (e: Exception) {
-            Log.w(TAG, "fetchArtworkBytes failed for $url: ${e.message}")
+            Log.w(TAG, "fetchArtworkBytes failed for $safeUrl: ${e.message}")
             null
         }
     }

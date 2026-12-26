@@ -11,6 +11,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.MoreExecutors
@@ -22,6 +23,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -29,6 +32,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -62,10 +66,10 @@ class PlayerController(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var mediaController: MediaController? = null
+    private var localPlayer: ExoPlayer? = null
     private var progressJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var loadJob: Job? = null
-    private var artworkJob: Job? = null
     private var isLoadingTrack: Boolean = false
     private var midTrackRetries: Int = 0
     private var lastKnownPositionMs: Long = 0L
@@ -73,6 +77,25 @@ class PlayerController(
 
     private val _state = MutableStateFlow(PlayerUiState())
     val state: StateFlow<PlayerUiState> = _state.asStateFlow()
+
+    private fun activePlayer(): Player? = localPlayer ?: mediaController
+
+    fun attachLocalPlayer(player: ExoPlayer) {
+        if (localPlayer === player) return
+        localPlayer?.removeListener(playerListener)
+        mediaController?.removeListener(playerListener)
+        localPlayer = player
+        player.addListener(playerListener)
+        startProgressLoop()
+        Log.i(TAG, "Attached direct ExoPlayer instance")
+    }
+
+    fun detachLocalPlayer(player: ExoPlayer) {
+        if (localPlayer === player) {
+            player.removeListener(playerListener)
+            localPlayer = null
+        }
+    }
 
     init {
         connectController()
@@ -85,7 +108,10 @@ class PlayerController(
             try {
                 val controller = future.get()
                 mediaController = controller
-                controller.addListener(playerListener)
+                // Only listen on MediaController if direct ExoPlayer is not attached yet.
+                if (localPlayer == null) {
+                    controller.addListener(playerListener)
+                }
                 startProgressLoop()
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to connect MediaController: ${e.message}")
@@ -98,14 +124,27 @@ class PlayerController(
             _state.update { it.copy(isPlaying = isPlaying) }
         }
 
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo,
+            newPosition: Player.PositionInfo,
+            reason: Int
+        ) {
+            if (isLoadingTrack) return
+            val pos = newPosition.positionMs.coerceAtLeast(0L)
+            lastKnownPositionMs = pos
+            _state.update { it.copy(positionMs = pos) }
+            Log.i(TAG, "onPositionDiscontinuity: ${oldPosition.positionMs} -> $pos reason=$reason")
+        }
+
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (isLoadingTrack) {
                 _state.update { it.copy(isBuffering = true) }
                 return
             }
+            val p = activePlayer()
             val st = _state.value
-            val pos = mediaController?.currentPosition?.takeIf { it > 0 } ?: lastKnownPositionMs
-            val dur = mediaController?.duration?.takeIf { it > 0 } ?: st.currentTrack?.durationMs ?: 0L
+            val pos = p?.currentPosition?.takeIf { it >= 0 } ?: lastKnownPositionMs
+            val dur = p?.duration?.takeIf { it > 0 } ?: st.currentTrack?.durationMs ?: 0L
             _state.update {
                 it.copy(
                     isBuffering = playbackState == Player.STATE_BUFFERING,
@@ -128,8 +167,9 @@ class PlayerController(
 
         override fun onPlayerError(error: PlaybackException) {
             Log.e(TAG, "Playback error: ${error.errorCodeName} ${error.message}")
+            if (isLoadingTrack) return
             val track = _state.value.currentTrack
-            val resumeAt = mediaController?.currentPosition?.takeIf { it > 0 } ?: lastKnownPositionMs
+            val resumeAt = activePlayer()?.currentPosition?.takeIf { it > 0 } ?: lastKnownPositionMs
             val isRecoverableIo = error.errorCode in setOf(
                 PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
                 PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
@@ -152,11 +192,11 @@ class PlayerController(
         progressJob?.cancel()
         progressJob = scope.launch {
             while (isActive) {
-                val mc = mediaController
-                if (mc != null && _state.value.currentTrack != null && !isLoadingTrack) {
-                    val pos = mc.currentPosition.coerceAtLeast(0L)
+                val p = activePlayer()
+                if (p != null && _state.value.currentTrack != null && !isLoadingTrack) {
+                    val pos = p.currentPosition.coerceAtLeast(0L)
                     if (pos > 0L) lastKnownPositionMs = pos
-                    val dur = mc.duration.takeIf { it > 0 } ?: _state.value.currentTrack?.durationMs ?: 0L
+                    val dur = p.duration.takeIf { it > 0 } ?: _state.value.currentTrack?.durationMs ?: 0L
                     _state.update { it.copy(positionMs = pos, durationMs = dur) }
                 }
                 delay(400)
@@ -247,32 +287,65 @@ class PlayerController(
         }
         isLoadingTrack = true
         loadJob?.cancel()
-        artworkJob?.cancel()
         loadJob = scope.launch {
             if (isRetry) {
                 delay(400L * midTrackRetries)
             }
             try {
-                // Play offline file directly with zero network usage if downloaded!
-                val localFile = offlineTrackStore?.getLocalFile(track.id)
-                val mc = mediaController ?: run {
+                // Ensure service / player is ready; wait briefly if still starting up.
+                var p = activePlayer()
+                var waits = 0
+                while (p == null && waits < 20) {
+                    delay(100L)
+                    p = activePlayer()
+                    waits++
+                }
+                if (p == null) {
                     isLoadingTrack = false
                     _state.update { it.copy(error = "Плеер ещё инициализируется", isBuffering = false) }
                     return@launch
                 }
 
-                // Immediately stop the previous track so old position / EOF events can never leak.
-                if (!isRetry) {
-                    mc.stop()
+                // NEVER call stop() between tracks (matches official SoundCloud PlaybackManager):
+                // stop() enters STATE_IDLE and dismisses HyperOS Dynamic Island / One UI Now Bar.
+                // Pausing stops old audio immediately while keeping the media capsule alive!
+                if (!isRetry && p.isPlaying) {
+                    p.pause()
                 }
 
-                val baseMetadata = MediaMetadata.Builder()
+                val localFile = offlineTrackStore?.getLocalFile(track.id)
+                val artUrl = track.mediumArtwork() ?: track.highResArtwork()
+
+                // Fetch artwork bytes IN PARALLEL with stream resolution so the MediaItem
+                // already contains the new artworkData before setMediaItem() is called —
+                // zero replaceMediaItem() flicker and instant Dynamic Island update!
+                val (streamInfo, artBytes) = coroutineScope {
+                    val artDeferred = async {
+                        withTimeoutOrNull(1_800L) { client.fetchArtworkBytes(artUrl) }
+                    }
+                    val streamDeferred = async {
+                        if (localFile != null) null
+                        else {
+                            val settings = settingsStore.current()
+                            client.resolveStream(track, preferHighQuality = settings.preferHighQuality)
+                        }
+                    }
+                    streamDeferred.await() to artDeferred.await()
+                }
+
+                val metaBuilder = MediaMetadata.Builder()
                     .setTitle(track.title)
                     .setDisplayTitle(track.title)
                     .setArtist(track.artist)
                     .setAlbumTitle(track.genre.ifBlank { "SoundCloud" })
                     .setArtworkUri(track.highResArtwork()?.let(Uri::parse))
-                    .build()
+                if (track.durationMs > 0L) {
+                    metaBuilder.setDurationMs(track.durationMs)
+                }
+                if (artBytes != null) {
+                    metaBuilder.setArtworkData(artBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                }
+                val metadata = metaBuilder.build()
 
                 val itemBuilder: MediaItem.Builder
                 val fmtLabel: String
@@ -286,15 +359,14 @@ class PlayerController(
                         .setUri(Uri.fromFile(localFile))
                         .setMimeType(mime)
                         .setMediaId(track.id.toString())
-                        .setMediaMetadata(baseMetadata)
+                        .setMediaMetadata(metadata)
                     fmtLabel = "Офлайн • ${localFile.extension.uppercase()}"
                 } else {
-                    val settings = settingsStore.current()
-                    val stream = client.resolveStream(track, preferHighQuality = settings.preferHighQuality)
+                    val stream = streamInfo!!
                     itemBuilder = MediaItem.Builder()
                         .setUri(stream.url)
                         .setMediaId(track.id.toString())
-                        .setMediaMetadata(baseMetadata)
+                        .setMediaMetadata(metadata)
                     if (stream.hls) {
                         itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
                     }
@@ -303,42 +375,20 @@ class PlayerController(
 
                 val mediaItem = itemBuilder.build()
                 val startPos = resumePositionMs.coerceAtLeast(0L)
+                lastKnownPositionMs = startPos
+
+                // Match ExoPlayer/SoundCloud best practice: only pass explicit start position when > 0.
                 if (startPos > 0L) {
-                    mc.setMediaItem(mediaItem, startPos)
+                    p.setMediaItem(mediaItem, startPos)
                 } else {
-                    mc.setMediaItem(mediaItem, 0L)
+                    p.setMediaItem(mediaItem)
                 }
-                mc.prepare()
-                mc.play()
+                p.prepare()
+                p.play()
                 isLoadingTrack = false
 
-                _state.update { it.copy(streamFormatLabel = fmtLabel, error = null) }
-
-                // Fetch artwork bytes through DPI bypass proxy and push updated MediaMetadata
-                // so HyperOS Dynamic Island / One UI Now Bar always display the NEW cover immediately.
-                val artUrl = track.mediumArtwork() ?: track.highResArtwork()
-                if (!artUrl.isNullOrBlank()) {
-                    artworkJob = scope.launch {
-                        val bytes = client.fetchArtworkBytes(artUrl) ?: return@launch
-                        if (_state.value.currentTrack?.id != track.id) return@launch
-                        val currentItem = mc.currentMediaItem ?: return@launch
-                        if (currentItem.mediaId != track.id.toString()) return@launch
-                        val updatedMeta = currentItem.mediaMetadata.buildUpon()
-                            .setTitle(track.title)
-                            .setDisplayTitle(track.title)
-                            .setArtist(track.artist)
-                            .setAlbumTitle(track.genre.ifBlank { "SoundCloud" })
-                            .setArtworkData(bytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                            .build()
-                        val updatedItem = currentItem.buildUpon()
-                            .setMediaMetadata(updatedMeta)
-                            .build()
-                        try {
-                            mc.replaceMediaItem(mc.currentMediaItemIndex, updatedItem)
-                        } catch (_: Exception) {
-                        }
-                    }
-                }
+                Log.i(TAG, "loadAndPlay OK: ${track.title} [$fmtLabel] startPos=$startPos hasArt=${artBytes != null}")
+                _state.update { it.copy(positionMs = startPos, streamFormatLabel = fmtLabel, error = null) }
             } catch (e: Exception) {
                 isLoadingTrack = false
                 Log.e(TAG, "Failed to resolve stream for ${track.title}: ${e.message}")
@@ -353,21 +403,37 @@ class PlayerController(
     }
 
     fun togglePlayPause() {
-        val mc = mediaController ?: return
-        if (mc.isPlaying) {
-            mc.pause()
-        } else if (mc.playbackState == Player.STATE_IDLE && _state.value.currentTrack != null) {
+        val p = activePlayer() ?: return
+        if (p.isPlaying) {
+            p.pause()
+        } else if (p.playbackState == Player.STATE_IDLE && _state.value.currentTrack != null) {
             loadAndPlay(_state.value.currentTrack!!)
         } else {
-            mc.play()
+            p.play()
         }
+    }
+
+    fun restartCurrentTrack() {
+        val cur = _state.value.currentTrack ?: return
+        lastKnownPositionMs = 0L
+        midTrackRetries = 0
+        loadAndPlay(cur, resumePositionMs = 0L)
     }
 
     fun seekTo(positionMs: Long) {
         val target = positionMs.coerceAtLeast(0L)
-        val mc = mediaController ?: return
+        val p = activePlayer() ?: return
+        val currentTrack = _state.value.currentTrack
+        // If stream is non-seekable or already ended/idle when restarting to 0, reload cleanly.
+        if (target == 0L && currentTrack != null &&
+            (!p.isCurrentMediaItemSeekable || p.playbackState == Player.STATE_ENDED || p.playbackState == Player.STATE_IDLE)
+        ) {
+            Log.i(TAG, "seekTo(0) on unseekable/ended player -> reloading ${currentTrack.title}")
+            loadAndPlay(currentTrack, resumePositionMs = 0L)
+            return
+        }
         lastKnownPositionMs = target
-        mc.seekTo(target)
+        p.seekTo(p.currentMediaItemIndex.coerceAtLeast(0), target)
         _state.update { it.copy(positionMs = target) }
     }
 
@@ -415,8 +481,8 @@ class PlayerController(
 
     fun skipPrevious() {
         val st = _state.value
-        val mc = mediaController
-        val livePos = mc?.currentPosition?.coerceAtLeast(0L) ?: st.positionMs
+        val p = activePlayer()
+        val livePos = p?.currentPosition?.coerceAtLeast(0L) ?: st.positionMs
         if (st.queue.isEmpty()) {
             seekTo(0L)
             return
@@ -428,13 +494,20 @@ class PlayerController(
         } else {
             0
         }
-        // If >4s into track OR pressing Prev on the very first track (repeat OFF),
-        // restart cleanly from 0:00 without tearing down or reloading the stream.
-        if (livePos > 4_000L || prevIndex == st.currentIndex) {
+        // Matches official SoundCloud DefaultPlaySessionController.q = 3000ms:
+        // restart cleanly from 0:00 if >=3s into track OR already on the first track (repeat OFF).
+        if (livePos >= 3_000L || prevIndex == st.currentIndex) {
+            Log.i(TAG, "skipPrevious -> restart track at 0:00 (livePos=$livePos, prevIndex=$prevIndex, curIdx=${st.currentIndex}, seekable=${p?.isCurrentMediaItemSeekable})")
             lastKnownPositionMs = 0L
             midTrackRetries = 0
-            seekTo(0L)
-            mc?.play()
+            val cur = st.currentTrack
+            if (p != null && p.isCurrentMediaItemSeekable && p.playbackState != Player.STATE_IDLE && p.playbackState != Player.STATE_ENDED) {
+                p.seekTo(p.currentMediaItemIndex.coerceAtLeast(0), 0L)
+                p.play()
+                _state.update { it.copy(positionMs = 0L) }
+            } else if (cur != null) {
+                loadAndPlay(cur, resumePositionMs = 0L)
+            }
             return
         }
         jumpToIndex(prevIndex)
@@ -512,7 +585,7 @@ class PlayerController(
                 _state.update { it.copy(sleepTimerRemainingSec = remaining) }
             }
             if (remaining <= 0) {
-                mediaController?.pause()
+                activePlayer()?.pause()
             }
         }
     }
@@ -525,7 +598,7 @@ class PlayerController(
         when (_state.value.repeatMode) {
             RepeatMode.ONE -> {
                 seekTo(0L)
-                mediaController?.play()
+                activePlayer()?.play()
             }
             else -> skipNext()
         }
